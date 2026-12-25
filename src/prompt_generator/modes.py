@@ -248,10 +248,12 @@ def _validate_recovery(value: Any, *, name: str = "recovery") -> dict[str, Any]:
     effect = recovery.get("effect", recovery.get("status"))
     if effect is None:
         raise ModeValidationError(f"{name} must record an effect classification")
+    if not isinstance(effect, str):
+        raise ModeResumeError("unsupported recovery effect classification")
     if effect in _CLOSED_EFFECTS:
         raise ModeResumeError("unknown or partial effect must remain closed until reconciled")
     if effect not in _EFFECTS:
-        raise ModeResumeError(f"unsupported recovery effect classification: {effect!r}")
+        raise ModeResumeError("unsupported recovery effect classification")
     if "effect" in recovery and "status" in recovery and recovery["effect"] != recovery["status"]:
         raise ModeResumeError("recovery effect and status disagree")
     return dict(recovery)

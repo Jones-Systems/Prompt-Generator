@@ -192,6 +192,12 @@ class SchemaResourceTests(unittest.TestCase):
 
 
 class IdentityTests(unittest.TestCase):
+    def test_optional_serialized_binding_fields_cannot_be_null(self):
+        binding = RepositoryBinding("bind-synthetic", "example/repo", "task/example").to_dict()
+        for field in ("root", "base", "head", "workspace"):
+            with self.subTest(field=field), self.assertRaisesRegex(IdentityError, field):
+                RepositoryBinding.from_dict({**binding, field: None})
+
     def test_workflow_aliases_do_not_create_identity(self):
         self.assertEqual(canonical_workflow("build"), "implementation")
         self.assertEqual(qualify_prompt_id(PROJECT, "A1"), f"{PROJECT}:A1")

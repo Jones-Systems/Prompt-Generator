@@ -164,7 +164,8 @@ class RepositoryBinding:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "RepositoryBinding":
-        allowed = {"binding_id", "repository", "branch", "delivery", "root", "base", "head", "workspace"}
+        optional = ("root", "base", "head", "workspace")
+        allowed = {"binding_id", "repository", "branch", "delivery", *optional}
         if not isinstance(value, Mapping):
             raise IdentityError("repository binding must be an object")
         missing = {"binding_id", "repository", "branch", "delivery"} - set(value)
@@ -173,6 +174,9 @@ class RepositoryBinding:
         unknown = set(value) - allowed
         if unknown:
             raise IdentityError(f"unknown repository binding field(s): {sorted(unknown)}")
+        for field in optional:
+            if field in value and not isinstance(value[field], str):
+                raise IdentityError(f"invalid {field} binding value")
         return cls(
             binding_id=value["binding_id"], repository=value["repository"], branch=value["branch"],
             delivery=value["delivery"], root=value.get("root"),

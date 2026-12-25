@@ -37,6 +37,15 @@ def fixture(name: str) -> dict:
 
 
 class ModeContractTests(unittest.TestCase):
+    def test_recovery_errors_do_not_echo_supplied_effect_values(self):
+        for effect in ("synthetic-effect-canary", {"value": "synthetic-effect-canary"}):
+            with self.subTest(effect_type=type(effect).__name__):
+                document = fixture("level-2.v1.json")
+                document["recovery"]["effect"] = effect
+                with self.assertRaisesRegex(ModeResumeError, "unsupported recovery effect") as caught:
+                    validate_mode(document)
+                self.assertNotIn("synthetic-effect-canary", str(caught.exception))
+
     def test_each_versioned_mode_is_explicit_and_nondispatchable(self):
         for name, mode in (
             ("level-1.v1.json", LEVEL_1),

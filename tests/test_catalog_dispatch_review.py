@@ -221,6 +221,20 @@ class DispatchAndReviewTests(unittest.TestCase):
                 self.assertEqual(ledger.record(**matching), ledger.record(matching))
         self.assertIsNone(ReviewLedger().record(**fields, payload=None, source=None, source_digest=None).source_digest)
 
+    def test_recorded_review_digests_are_immutable(self):
+        evidence = ReviewEvidence(
+            qualify_prompt_id(PROJECT, "A1"), 1, "source-1", digest("payload"), "reviewer-a",
+            source_digest=digest("source"),
+        )
+        for entry in (evidence, evidence.to_dict()):
+            self.assertEqual(ReviewLedger().record(entry, payload="payload", source="source"), evidence)
+            for supplied in ({"payload": "other"}, {"source": "other"}, {"payload_digest": digest("other")}):
+                with self.subTest(entry=type(entry).__name__, field=next(iter(supplied))):
+                    ledger = ReviewLedger()
+                    with self.assertRaisesRegex(ReviewError, "does not match"):
+                        ledger.record(entry, **supplied)
+                    self.assertEqual(ledger.entries, ())
+
     def test_carrier_id_rejects_surrounding_whitespace(self):
         prompt_id = qualify_prompt_id(PROJECT, "A5")
         ledger = DispatchLedger()

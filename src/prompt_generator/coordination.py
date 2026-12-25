@@ -95,19 +95,23 @@ class CoordinationGate:
 
     def __post_init__(self) -> None:
         _text(self.coordinator, name="coordinator", allow_empty=True)
-        _text_sequence(self.participants, name="participants")
-        if self.required_participants is None:
-            object.__setattr__(self, "required_participants", tuple(self.participants))
-        _text_sequence(self.required_participants, name="required_participants")
+        participants = _text_sequence(self.participants, name="participants")
+        required = participants if self.required_participants is None else _text_sequence(
+            self.required_participants, name="required_participants",
+        )
         if not isinstance(self.gates, (list, tuple)):
             raise CoordinationError("gates must be an array")
-        if any(not isinstance(gate, GateResult) for gate in self.gates):
+        gates = tuple(self.gates)
+        if any(not isinstance(gate, GateResult) for gate in gates):
             raise CoordinationError("gates must contain GateResult values")
-        gate_ids = [gate.gate_id for gate in self.gates]
+        gate_ids = [gate.gate_id for gate in gates]
         if len(gate_ids) != len(set(gate_ids)):
             duplicates = sorted({gate_id for gate_id in gate_ids if gate_ids.count(gate_id) > 1})
             raise CoordinationError(f"duplicate gate_id: {', '.join(duplicates)}")
         _boolean(self.fictional_coordinator, name="fictional_coordinator")
+        object.__setattr__(self, "participants", participants)
+        object.__setattr__(self, "required_participants", required)
+        object.__setattr__(self, "gates", gates)
 
     @classmethod
     def from_value(cls, value: "CoordinationGate | Mapping[str, Any]") -> "CoordinationGate":
@@ -150,6 +154,7 @@ def validate_coordination(value: CoordinationGate | Mapping[str, Any]) -> Coordi
     if gate.coordinator not in gate.participants:
         failures.append("coordinator is not a declared participant")
     statuses = {item.gate_id: item for item in gate.gates}
+    required = set(gate.required_participants)
     for participant in gate.required_participants:
         item = statuses.get(participant)
         if item is None:
@@ -161,7 +166,7 @@ def validate_coordination(value: CoordinationGate | Mapping[str, Any]) -> Coordi
         elif item.status == "fail":
             failures.append(f"failed required gate: {participant}")
     for item in gate.gates:
-        if item.gate_id in gate.required_participants:
+        if item.gate_id in required:
             continue
         if item.status == "unavailable":
             failures.append(f"unavailable gate: {item.gate_id}")

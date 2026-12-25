@@ -208,10 +208,19 @@ class ReviewLedger:
         )
 
     def record(self, entry: ReviewEvidence | Mapping[str, Any] | None = None, **fields: Any) -> ReviewEvidence:
-        if "payload" in fields and "payload_digest" not in fields:
-            fields["payload_digest"] = digest(fields.pop("payload"))
-        if "source" in fields and "source_digest" not in fields:
-            fields["source_digest"] = digest(fields.pop("source"))
+        original = entry.to_dict() if isinstance(entry, ReviewEvidence) else entry or {}
+        serialized = "kind" in original or "schema_version" in original
+        for name in ("payload", "source"):
+            field = f"{name}_digest"
+            if name in fields:
+                content = fields.pop(name)
+                if field not in fields:
+                    fields[field] = digest(content)
+                elif content is not None and digest(content) != fields[field]:
+                    raise ReviewError(f"{field} does not match {name}")
+            proposed = fields.get(field)
+            if proposed is not None and (serialized or field in original) and proposed != original.get(field):
+                raise ReviewError(f"{field} does not match recorded evidence")
         if entry is None:
             item = self._coerce(fields)
         else:

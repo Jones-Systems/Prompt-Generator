@@ -18,6 +18,36 @@ ROOT = Path(__file__).parents[1]
 
 
 class CoordinationTests(unittest.TestCase):
+    def test_coordination_gate_owns_its_inputs(self):
+        participants = ["real"]
+        required = ["real"]
+        gates = [GateResult("real", "fail")]
+        gate = CoordinationGate("real", participants, gates, required)
+        original = validate_coordination(gate)
+        self.assertFalse(original.ready)
+        participants.clear()
+        required.clear()
+        gates.clear()
+        self.assertEqual((gate.participants, gate.required_participants), (("real",), ("real",)))
+        self.assertEqual(gate.gates, (GateResult("real", "fail"),))
+        self.assertEqual(validate_coordination(gate), original)
+
+    def test_gate_membership_checks_scale_with_participants(self):
+        class GateID(str):
+            comparisons = 0
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                GateID.comparisons += 1
+                return super().__eq__(other)
+
+        participants = tuple(f"participant-{index}" for index in range(64))
+        gates = tuple(GateResult(GateID(participant), "pass") for participant in participants)
+        gate = CoordinationGate(participants[0], participants, gates)
+        GateID.comparisons = 0
+        self.assertTrue(validate_coordination(gate).ready)
+        self.assertLess(GateID.comparisons, 4 * len(participants))
+
     def test_fictional_silent_and_unavailable_gates_fail_closed(self):
         decision = validate_coordination({"coordinator": "fictional-coordinator", "participants": ["fictional-coordinator"], "required_participants": ["review"], "gates": {}})
         self.assertFalse(decision)
