@@ -13,12 +13,12 @@ import json
 import os
 from pathlib import Path
 import stat
-import sys
 import tempfile
 from typing import Any, Iterable, Mapping
 
 from . import integrity
 from .contracts import canonical_json_bytes, parse_json_bytes
+from .paths import _macos_root_alias
 
 
 class MigrationError(ValueError):
@@ -142,23 +142,6 @@ def _coerce_provenance(value: MigrationProvenance | Mapping[str, Any] | None) ->
         value["source"], value["source_revision"], value.get("imported", True),
         value.get("license"), value.get("ownership"), value.get("notes"),
     )
-
-
-def _macos_root_alias(path: Path) -> Path:
-    # macOS uses these root aliases for system paths, including TMPDIR.
-    if sys.platform != "darwin" or path.anchor != "/" or len(path.parts) < 2:
-        return path
-    name = path.parts[1]
-    if name not in {"etc", "tmp", "var"}:
-        return path
-    private = Path("/private") / name
-    try:
-        target = Path("/").joinpath(name).readlink()
-    except OSError:
-        return path
-    if target in {private, private.relative_to("/")}:
-        return private.joinpath(*path.parts[2:])
-    return path
 
 
 def _reject_symlink_components(path: Path) -> Path:
@@ -411,6 +394,9 @@ def _publish_no_clobber(temporary: Path, target: Path) -> bool:
     race.  The temporary name is removed after a successful publication.
     """
 
+    from .paths import assert_directory_ancestors
+
+    assert_directory_ancestors(target)
     try:
         os.link(temporary, target)
     except FileExistsError:
@@ -480,9 +466,11 @@ def copy_then_verify(
             continue
         fd, temporary = tempfile.mkstemp(prefix=".migration-", dir=target.parent)
         temp_path = Path(temporary)
-        temp_info = os.fstat(fd)
+        temp_info = None
         try:
+            temp_info = os.fstat(fd)
             with os.fdopen(fd, "wb") as stream:
+                fd = None
                 stream.write(source_bytes)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -498,7 +486,11 @@ def copy_then_verify(
                 raise MigrationError(f"destination verification failed: {target}")
             copied.append(MigrationItem(**{**item.__dict__, "action": "copied"}))
         finally:
-            integrity.discard_temporary_file(temp_path, temp_info)
+            try:
+                if fd is not None:
+                    os.close(fd)
+            finally:
+                integrity.discard_temporary_file(temp_path, temp_info)
     return MigrationReport(
         report.source_root, report.destination_root, False, tuple(copied), (),
         report.provenance, True, True,

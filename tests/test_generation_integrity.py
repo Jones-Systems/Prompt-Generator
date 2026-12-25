@@ -73,6 +73,57 @@ class RenderingTests(unittest.TestCase):
 
 
 class PathTests(unittest.TestCase):
+    def test_public_writer_uses_the_bound_macos_alias(self):
+        from unittest import mock
+
+        from prompt_generator import integrity
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            actual = root / "private-tmp"
+            actual.mkdir()
+            alias = root / "system-tmp"
+            alias.symlink_to(actual, target_is_directory=True)
+
+            def bind_system_alias(path):
+                return actual / path.relative_to(alias) if path.is_relative_to(alias) else path
+
+            with mock.patch.object(integrity, "_macos_root_alias", side_effect=bind_system_alias, create=True):
+                integrity.atomic_write_bytes(alias / "output", b"sample")
+                with self.assertRaisesRegex(PathSafetyError, "parent traversal"):
+                    integrity.atomic_write_bytes(alias / ".." / "other", b"sample")
+            self.assertEqual((actual / "output").read_bytes(), b"sample")
+            self.assertFalse((root / "other").exists())
+
+    def test_atomic_write_cleans_up_when_temporary_identity_cannot_be_read(self):
+        import errno
+        import os
+        from unittest import mock
+
+        from prompt_generator import integrity
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            fd, name = tempfile.mkstemp(dir=root)
+            try:
+                with (
+                    mock.patch.object(tempfile, "mkstemp", return_value=(fd, name)),
+                    mock.patch.object(os, "fstat", side_effect=OSError(errno.EIO, "temporary stat failed")),
+                    self.assertRaises(OSError) as caught,
+                ):
+                    integrity.atomic_write_bytes(root / "output", b"sample")
+                self.assertEqual(caught.exception.errno, errno.EIO)
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+                self.assertEqual(list(root.iterdir()), [])
+            finally:
+                try:
+                    os.close(fd)
+                except OSError as exc:
+                    if exc.errno != errno.EBADF:
+                        raise
+
     def test_atomic_write_rechecks_ancestors_after_staging(self):
         import os
         import stat
@@ -163,6 +214,23 @@ class PathTests(unittest.TestCase):
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_temporary_current_is_removed_if_its_directory_flush_fails(self):
+        import errno
+        from unittest import mock
+
+        from prompt_generator import integrity
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = GenerationStore(Path(directory).resolve())
+            with (
+                mock.patch.object(integrity, "fsync_directory", side_effect=OSError(errno.EIO, "directory flush failed")),
+                self.assertRaises(OSError) as caught,
+            ):
+                store._publish_current("a" * 64)
+            self.assertEqual(caught.exception.errno, errno.EIO)
+            self.assertFalse(store.current_path.exists())
+            self.assertEqual(list(store.root.glob(".CURRENT.tmp-*")), [])
+
     @staticmethod
     def _make_snapshot_writable(snapshot: Path) -> None:
         os.chmod(snapshot, 0o755)

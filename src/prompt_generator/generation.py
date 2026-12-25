@@ -507,9 +507,14 @@ class GenerationStore:
             assert_regular_output(self.current_path, allow_existing=True)
         temporary = self.root / f".{CURRENT_FILENAME}.tmp-{secrets.token_hex(8)}"
         temporary_info = None
+
+        def record_publication(info: os.stat_result) -> None:
+            nonlocal temporary_info
+            temporary_info = info
+
         try:
-            atomic_write_bytes(temporary, (generation_id + "\n").encode("ascii"), mode=0o444)
-            temporary_info = temporary.lstat()
+            atomic_write_bytes(temporary, (generation_id + "\n").encode("ascii"), mode=0o444,
+                               _record_publication=record_publication)
             assert_directory_ancestors(self.current_path)
             os.replace(temporary, self.current_path)
             directory_fd = os.open(self.root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
