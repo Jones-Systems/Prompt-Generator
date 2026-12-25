@@ -23,7 +23,7 @@ from prompt_generator.generation import (
     render_prompt,
 )
 from prompt_generator.contracts import canonical_json_bytes, canonical_json_loads
-from prompt_generator.integrity import atomic_write_bytes, payload_and_file_integrity
+from prompt_generator.integrity import IntegrityError, atomic_write_bytes, fsync_directory, payload_and_file_integrity
 from prompt_generator.identity import project_id_from_seed, qualify_prompt_id
 from prompt_generator.paths import PathSafetyError, rooted_path, safe_relative_path
 
@@ -143,6 +143,37 @@ class PathTests(unittest.TestCase):
                 result = store.publish(PromptCatalog([prompt()]))
             self.assertEqual((Path(directory) / "target").read_bytes(), b"written")
             self.assertEqual(store.read_current().generation_id, result.generation_id)
+
+    def test_directory_flush_propagates_io_errors(self):
+        with mock.patch.object(os, "open", side_effect=OSError(errno.EIO, "directory I/O error")):
+            with self.assertRaises(OSError) as caught:
+                fsync_directory(Path("sample"))
+        self.assertEqual(caught.exception.errno, errno.EIO)
+
+    def test_new_output_propagates_a_no_clobber_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(os, "link", side_effect=FileExistsError(errno.EEXIST, "name already in use")):
+                with self.assertRaises(FileExistsError):
+                    atomic_write_bytes(root / "output", b"sample")
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_replacement_rechecks_metadata_after_writing_the_temporary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "output"
+            target.write_bytes(b"original")
+            prior = target.stat()
+            real_fsync = os.fsync
+
+            def flush_and_update_timestamp(fd):
+                real_fsync(fd)
+                os.utime(target, ns=(prior.st_atime_ns, prior.st_mtime_ns + 1_000_000_000))
+
+            with mock.patch.object(os, "fsync", side_effect=flush_and_update_timestamp):
+                with self.assertRaisesRegex(IntegrityError, "output changed"):
+                    atomic_write_bytes(target, b"replacement", replace=True, expected=b"original")
+            self.assertEqual(target.read_bytes(), b"original")
+            self.assertEqual(list(Path(directory).iterdir()), [target])
 
     def test_symlink_escape_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

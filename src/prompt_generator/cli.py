@@ -30,6 +30,7 @@ from .migration import (
     MigrationItem,
     MigrationProvenance,
     MigrationReport,
+    _reject_symlink_components,
     copy_then_verify,
     dry_run_import,
 )
@@ -74,7 +75,7 @@ def _dispatch_ledger_target(path: str) -> Path:
 
     if path == "-":
         raise CLIError("dispatch ledger must be a local path")
-    target = Path(path)
+    target = _reject_symlink_components(Path(path))
     parent = target.parent
     if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
         raise CLIError(f"dispatch ledger parent is not a real directory: {parent}")
@@ -130,6 +131,7 @@ def _read_json(path: str) -> Any:
 
 
 def _write_bytes(path: str, data: bytes, *, expected: bytes | None | object = _UNSET) -> None:
+    options: dict[str, Any] = {"mode": 0o644}
     if path == "-":
         raise CLIError("a local output path is required; refusing to write binary data to stdout")
     target = Path(path)
@@ -140,14 +142,12 @@ def _write_bytes(path: str, data: bytes, *, expected: bytes | None | object = _U
         raise CLIError(f"output parent is not a real directory: {parent}")
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
+    options["replace"] = target.exists()
     if expected is not _UNSET:
-        if target.is_symlink():
-            raise CLIError(f"output is a symlink: {path}")
-        current = target.read_bytes() if target.exists() else None
-        if current != expected:
-            raise CLIError(f"output changed during dispatch operation: {path}")
+        options["replace"] = expected is not None
+        options["expected"] = expected
     try:
-        atomic_write_bytes(target, data, replace=target.exists(), mode=0o644)
+        atomic_write_bytes(target, data, **options)
     except OSError as exc:
         raise CLIError(f"cannot write output: {path}") from exc
 
@@ -329,8 +329,8 @@ def _validate_migration_report(value: Any) -> dict[str, Any]:
         if not _valid_digest(item_value["source_digest"]):
             raise CLIError("migration item source_digest must be sha256")
         for field in ("identity", "collision", "error"):
-            if field in item_value and not isinstance(item_value[field], str):
-                raise CLIError(f"migration item {field} must be text when supplied")
+            if field in item_value and (not isinstance(item_value[field], str) or not item_value[field]):
+                raise CLIError(f"migration item {field} must be non-empty text when supplied")
         if "revision" in item_value:
             _strict_positive_integer(item_value["revision"], name="migration item revision")
         if item_value["action"] not in {"copy", "copied", "unchanged", "collision"}:
@@ -610,10 +610,10 @@ def _is_replaceable_plan(data: bytes) -> bool:
     if not data:
         return True
     try:
-        value = parse_json_bytes(data)
-    except ContractError:
+        value = _validate_migration_report(parse_json_bytes(data, canonical=True))
+    except (CLIError, ContractError, RecursionError, TypeError):
         return False
-    return isinstance(value, Mapping) and value.get("kind") == "migration-report" and value.get("dry_run") is True
+    return value["dry_run"] and value["source_preserved"] and not value["verified"]
 
 
 def _run_migration(args: argparse.Namespace) -> int:
@@ -629,17 +629,21 @@ def _run_migration(args: argparse.Namespace) -> int:
     selected_plan = plan
     plan_digest = sha256_digest(plan_bytes)
     if args.plan and args.dry_run:
-        plan_path = Path(args.plan)
+        plan_path = _reject_symlink_components(Path(args.plan))
         source_path = Path(plan.source_root)
-        if plan_path.resolve().is_relative_to(source_path.resolve()):
+        if plan_path.is_relative_to(source_path):
             raise CLIError("migration plan must be outside the source")
         if plan_path.exists() and any(plan_path.samefile(item.source) for item in plan.items):
             raise CLIError("migration plan must not alias a source file")
-        if any(Path(item.target).is_relative_to(plan_path.resolve()) for item in plan.items):
+        targets = (Path(item.target) for item in plan.items)
+        if plan_path == Path(plan.destination_root) or any(
+            target.is_relative_to(plan_path) or plan_path.is_relative_to(target) for target in targets
+        ):
             raise CLIError("migration plan must not take the path of a destination file")
-        if plan_path.exists() and not _is_replaceable_plan(_read_bytes(args.plan)):
+        previous = _read_bytes(str(plan_path)) if plan_path.exists() else None
+        if previous is not None and not _is_replaceable_plan(previous):
             raise CLIError("migration plan would replace a file that is not a migration plan")
-        _write_bytes(args.plan, plan_bytes)
+        _write_bytes(str(plan_path), plan_bytes, expected=previous)
     if args.apply:
         if args.plan:
             supplied = _read_bytes(args.plan)

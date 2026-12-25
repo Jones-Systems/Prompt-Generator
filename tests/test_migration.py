@@ -237,6 +237,46 @@ class MigrationTests(unittest.TestCase):
                 with self.assertRaisesRegex(UnsafeMigrationPathError, "hard-linked"):
                     dry_run_import(source, destination)
 
+    def test_ambiguous_absolute_path_is_refused_during_planning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.mkdir()
+            (source / "sample.txt").write_bytes(b"sample")
+            with self.assertRaises(UnsafeMigrationPathError):
+                dry_run_import(source, "/" + str(source / "destination"))
+
+    def test_destination_retry_requires_the_original_regular_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "target"
+            target.touch()
+            linked = root / "linked"
+            linked.hardlink_to(target)
+            other = root / "other"
+            other.touch()
+            alias = root / "alias"
+            alias.symlink_to(other)
+            for observation in (other.lstat(), alias.lstat()):
+                with self.subTest(mode=observation.st_mode):
+                    real_lstat = Path.lstat
+                    sleep = mock.Mock()
+
+                    def observed(path):
+                        return observation if path == target and sleep.called else real_lstat(path)
+
+                    with mock.patch.object(migration.time, "sleep", sleep), mock.patch.object(Path, "lstat", observed):
+                        with self.assertRaises(UnsafeMigrationPathError):
+                            migration._safe_target(root, target)
+
+    def test_empty_detected_identity_makes_plan_invalid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.json"
+            source.write_bytes(b'{"prompt_id":"","revision":1}\n')
+            report = dry_run_import(source, root / "destination.json")
+            self.assertFalse(report.ok)
+            self.assertIsNone(report.items[0].identity)
+
 
 if __name__ == "__main__":
     unittest.main()

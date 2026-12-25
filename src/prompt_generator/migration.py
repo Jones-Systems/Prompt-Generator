@@ -18,6 +18,7 @@ import time
 from typing import Any, Iterable, Mapping
 
 from .contracts import canonical_json_bytes, parse_json_bytes
+from .integrity import fsync_directory, publish_new_file
 
 
 class MigrationError(ValueError):
@@ -146,7 +147,10 @@ def _coerce_provenance(value: MigrationProvenance | Mapping[str, Any] | None) ->
 def _absolute_path(path: Path) -> Path:
     """Return an absolute lexical path without following symlinks."""
 
-    return Path(os.path.abspath(os.fspath(path)))
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    if absolute.anchor == "//":
+        raise UnsafeMigrationPathError("ambiguous double-leading path separator")
+    return absolute
 
 
 def _reject_symlink_components(path: Path) -> Path:
@@ -171,6 +175,8 @@ def _reject_symlink_components(path: Path) -> Path:
             raise MigrationError(f"cannot inspect path: {cursor}") from exc
         if stat.S_ISLNK(mode):
             raise UnsafeMigrationPathError(f"symlink path component is not allowed: {cursor}")
+        if cursor != absolute and not stat.S_ISDIR(mode):
+            raise UnsafeMigrationPathError(f"path ancestor is not a real directory: {cursor}")
     return absolute
 
 
@@ -248,18 +254,26 @@ def _safe_target(root: Path, target: Path) -> None:
         current /= part
         if current.is_symlink():
             raise UnsafeMigrationPathError(f"destination symlink component: {current}")
-    if target.is_symlink():
-        raise UnsafeMigrationPathError(f"destination symlink target: {target}")
-    if target.exists():
-        if not target.is_file():
-            raise MigrationError(f"destination target is not a regular file: {target}")
-        for _ in range(10):
-            # A concurrent apply holds a second link only between link and unlink.
-            if target.lstat().st_nlink == 1:
-                break
-            time.sleep(0.01)
-        else:
-            raise UnsafeMigrationPathError(f"hard-linked destination target: {target}")
+    try:
+        original = target.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(original.st_mode):
+        raise UnsafeMigrationPathError(f"destination target is not a regular file: {target}")
+    observed = original
+    for _ in range(10):
+        if observed.st_nlink == 1:
+            return
+        # A concurrent apply holds a second link only between link and unlink.
+        time.sleep(0.01)
+        try:
+            observed = target.lstat()
+        except FileNotFoundError as exc:
+            raise UnsafeMigrationPathError(f"destination target changed while checking links: {target}") from exc
+        if not stat.S_ISREG(observed.st_mode) or not os.path.samestat(original, observed):
+            raise UnsafeMigrationPathError(f"destination target changed while checking links: {target}")
+    if observed.st_nlink != 1:
+        raise UnsafeMigrationPathError(f"hard-linked destination target: {target}")
 
 
 def _identity(data: bytes) -> tuple[str | None, int | None, str | None]:
@@ -275,6 +289,8 @@ def _identity(data: bytes) -> tuple[str | None, int | None, str | None]:
     revision = value.get("revision")
     if prompt_id is not None and not isinstance(prompt_id, str):
         return None, None, "prompt_id is not text"
+    if prompt_id == "":
+        return None, None, "prompt_id is empty"
     if revision is not None and (isinstance(revision, bool) or not isinstance(revision, int)):
         return prompt_id, None, "revision is not an integer"
     if revision is not None and revision < 1:
@@ -393,20 +409,6 @@ def _planned_source_snapshot(
     return destination_root, snapshot
 
 
-def _fsync_directory(directory: Path) -> None:
-    """Flush a directory after publishing a new entry when supported."""
-
-    flags = getattr(os, "O_DIRECTORY", 0) | os.O_RDONLY
-    try:
-        fd = os.open(directory, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _publish_no_clobber(temporary: Path, target: Path) -> bool:
     """Atomically publish *temporary* only when *target* is absent.
 
@@ -417,11 +419,10 @@ def _publish_no_clobber(temporary: Path, target: Path) -> bool:
     """
 
     try:
-        os.link(temporary, target)
+        publish_new_file(temporary, target)
     except FileExistsError:
         return False
-    os.unlink(temporary)
-    _fsync_directory(target.parent)
+    fsync_directory(target.parent)
     return True
 
 

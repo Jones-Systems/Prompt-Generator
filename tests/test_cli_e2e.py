@@ -289,6 +289,7 @@ class CLIE2ETests(unittest.TestCase):
             document = canonical_json_loads(plan.read_bytes())
             for change in ({"ok": False}, *({"items": [{**document["items"][0], **field}]} for field in (
                 {"identity": None}, {"revision": None}, {"collision": 1}, {"error": []},
+                {"identity": ""}, {"collision": ""}, {"error": ""},
             ))):
                 plan.write_bytes(canonical_json_bytes({**document, **change}))
                 self.assertEqual(self.invoke("validate", str(plan))[0], 2, change)
@@ -320,6 +321,8 @@ class CLIE2ETests(unittest.TestCase):
                 root_path / "notes.txt": b"notes",
                 root_path / "ledger.json": b'{"kind":"dispatch-ledger"}\n',
                 root_path / "applied.json": b'{"dry_run":false,"kind":"migration-report"}\n',
+                root_path / "unsupported.json": b'{"dry_run":true,"kind":"migration-report","schema_version":2}\n',
+                root_path / "incomplete.json": b'{"dry_run":true,"kind":"migration-report"}\n',
             }
             for path, data in kept.items():
                 path.write_bytes(data)
@@ -340,6 +343,57 @@ class CLIE2ETests(unittest.TestCase):
             self.assertEqual(status, 0)
             status, _, _ = self.invoke("import", str(source), str(destination), "--apply", "--plan", str(plan))
             self.assertEqual(status, 0)
+
+    def test_plan_uses_the_normalized_output_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            (source / "sample.txt").write_bytes(b"sample")
+            plan = source / "unused" / ".." / ".." / "plan.json"
+            status, _, error = self.invoke("import", str(source), str(root / "destination"), "--plan", str(plan))
+            self.assertEqual(status, 0, error)
+            self.assertTrue((root / "plan.json").is_file())
+            self.assertFalse((source / "unused").exists())
+
+    def test_plan_cannot_occupy_a_destination_root_or_file_subtree(self) -> None:
+        for empty in (False, True):
+            with self.subTest(empty=empty), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = root / "source"
+                source.mkdir()
+                destination = root / "destination"
+                if not empty:
+                    (source / "sample.txt").write_bytes(b"sample")
+                plan = destination if empty else destination / "sample.txt" / "plan.json"
+                status, _, _ = self.invoke("import", str(source), str(destination), "--plan", str(plan))
+                self.assertEqual(status, 2)
+                self.assertFalse(destination.exists())
+
+    def test_plan_rewrite_requires_the_validated_preimage(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.txt"
+            source.write_bytes(b"sample")
+            plan = root / "plan.json"
+            args = ("import", str(source), str(root / "destination"), "--plan", str(plan))
+            self.assertEqual(self.invoke(*args)[0], 0)
+            previous = plan.read_bytes()
+            plan.write_bytes(b"new contents")
+            with mock.patch("prompt_generator.cli._read_bytes", return_value=previous):
+                status, _, _ = self.invoke(*args)
+            self.assertEqual(status, 2)
+            self.assertEqual(plan.read_bytes(), b"new contents")
+
+    def test_dispatch_check_refuses_non_directory_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = root / "file.txt"
+            parent.touch()
+            request = root / "request.json"
+            request.write_bytes(canonical_json_bytes(dispatch_request()))
+            status, _, _ = self.invoke("dispatch", "check", str(parent / "nested" / "ledger.json"), str(request))
+            self.assertEqual(status, 2)
 
     def test_colliding_or_altered_plan_is_nonzero_and_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

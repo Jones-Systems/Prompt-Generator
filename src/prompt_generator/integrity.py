@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import stat
 import tempfile
 from typing import Any, Mapping
 
@@ -137,7 +138,7 @@ def fsync_directory(directory: Path) -> None:
 
     try:
         directory_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    except OSError:
+    except PermissionError:
         return
     try:
         os.fsync(directory_fd)
@@ -158,17 +159,31 @@ def release_lock_file(fd: int, path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+def publish_new_file(temporary: Path, target: Path) -> None:
+    """Publish a same-directory temporary without replacing another entry."""
+
+    os.link(temporary, target)
+    temporary.unlink()
+
+
+def _output_version(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def atomic_write_bytes(
     path: str | os.PathLike[str],
     data: bytes,
     *,
     replace: bool = False,
     mode: int = 0o444,
+    expected: bytes | None = None,
 ) -> IntegrityRecord:
     """Write bytes using a same-directory temporary and atomic replacement.
 
     The target is checked before any write.  Existing symlink and hard-linked
-    files are rejected even when replacement was requested.
+    files are rejected even when replacement was requested. With expected
+    bytes, serialize cooperating replacements and verify the preimage again
+    before publishing.
     """
 
     if not isinstance(data, bytes):
@@ -180,7 +195,20 @@ def atomic_write_bytes(
     assert_regular_output(target, allow_existing=replace)
     fd: int | None = None
     temporary: Path | None = None
+    current = None
     try:
+        if replace and expected is not None:
+            try:
+                from fcntl import LOCK_EX, LOCK_NB, flock
+            except ImportError as exc:
+                raise IntegrityError("cannot lock existing output on this platform") from exc
+
+            flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+            current = os.fdopen(os.open(target, flags), "rb")
+            flock(current, LOCK_EX | LOCK_NB)
+            original = os.fstat(current.fileno())
+            if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1 or current.read(len(expected) + 1) != expected:
+                raise IntegrityError(f"output changed before publication: {target}")
         fd, temporary_name = tempfile.mkstemp(prefix=".prompt-write-", dir=str(parent))
         temporary = Path(temporary_name)
         os.fchmod(fd, mode)
@@ -191,7 +219,12 @@ def atomic_write_bytes(
             os.fsync(stream.fileno())
         if temporary.is_symlink() or temporary.stat().st_nlink != 1:
             raise IntegrityError("temporary output target changed unexpectedly")
-        os.replace(temporary, target)
+        if current is not None and _output_version(target.lstat()) != _output_version(original):
+            raise IntegrityError(f"output changed before publication: {target}")
+        if replace:
+            os.replace(temporary, target)
+        else:
+            publish_new_file(temporary, target)
         temporary = None
         fsync_directory(parent)
     except BaseException:
@@ -203,6 +236,9 @@ def atomic_write_bytes(
             except FileNotFoundError:
                 pass
         raise
+    finally:
+        if current is not None:
+            current.close()
     return IntegrityRecord.from_bytes(data)
 
 
