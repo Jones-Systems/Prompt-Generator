@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
 import stat
@@ -135,17 +136,21 @@ def _output_mode(path: Path) -> int:
         metadata = path.lstat()
     except FileNotFoundError:
         return 0o600
+    mode = stat.S_IMODE(metadata.st_mode)
     list_attributes = getattr(os, "listxattr", None)
     if list_attributes is None:
-        raise CLIError("cannot check access control before rewriting output")
-    for candidate in (path, path.parent):
+        return mode
+    access_attributes = {"system.posix_acl_access", "system.nfs4_acl", "system.nfs4_dacl"}
+    for candidate, protected in ((path, access_attributes), (path.parent, {"system.posix_acl_default"})):
         try:
             attributes = list_attributes(candidate, follow_symlinks=False)
         except OSError as exc:
+            if exc.errno in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+                continue
             raise CLIError("cannot check access control before rewriting output") from exc
-        if any("acl" in attribute.casefold() for attribute in attributes):
+        if not protected.isdisjoint(attributes):
             raise CLIError("cannot preserve access control when rewriting output")
-    return stat.S_IMODE(metadata.st_mode)
+    return mode
 
 
 def _write_bytes(path: str, data: bytes, *, expected: bytes | None | object = _UNSET) -> None:

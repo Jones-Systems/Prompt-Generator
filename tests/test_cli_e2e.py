@@ -320,11 +320,78 @@ class CLIE2ETests(unittest.TestCase):
             source.write_text("synthetic input\n", encoding="utf-8")
             plan = root / "plan.json"
             plan.touch()
-            with mock.patch("prompt_generator.cli.os.listxattr", return_value=["system.posix_acl_access"], create=True):
-                status, output, error = self.invoke("import", str(source), str(root / "destination"), "--plan", str(plan))
-            self.assertEqual((status, output), (2, ""))
-            self.assertIn("access control", error)
-            self.assertEqual(plan.read_bytes(), b"")
+            for location, attribute in (
+                (plan, "system.posix_acl_access"), (plan, "system.nfs4_acl"),
+                (plan, "system.nfs4_dacl"), (root, "system.posix_acl_default"),
+            ):
+                with self.subTest(attribute=attribute):
+                    def list_attributes(path, *, follow_symlinks):
+                        return [attribute] if path == location else []
+
+                    with mock.patch("prompt_generator.cli.os.listxattr", side_effect=list_attributes, create=True):
+                        status, output, error = self.invoke("import", str(source), str(root / "destination"), "--plan", str(plan))
+                    self.assertEqual((status, output), (2, ""))
+                    self.assertIn("access control", error)
+                    self.assertEqual(plan.read_bytes(), b"")
+
+    def test_dispatch_records_twice_without_listxattr(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger = root / "ledger.json"
+            request = root / "request.json"
+            document = {
+                "schema_version": 1,
+                "kind": "dispatch-request",
+                "prompt_id": f"{PROJECT}:A1",
+                "revision": 1,
+                "carrier": {"carrier_id": "synthetic-carrier", "dispatchable": False, "kind": "markdown"},
+                "payload_digest": "sha256:" + "a" * 64,
+            }
+            with mock.patch.dict(os.__dict__):
+                os.__dict__.pop("listxattr", None)
+                for revision in (1, 2):
+                    document["revision"] = revision
+                    request.write_bytes(canonical_json_bytes(document))
+                    status, _, error = self.invoke("dispatch", "record", str(ledger), str(request))
+                    self.assertEqual(status, 0, error)
+                    if revision == 1:
+                        ledger.chmod(0o640)
+                self.assertEqual(ledger.stat().st_mode & 0o777, 0o640)
+                self.assertEqual(len(canonical_json_loads(ledger.read_bytes())["records"]), 2)
+
+    def test_plan_rewrite_when_acl_attributes_are_unavailable_or_unrelated(self) -> None:
+        import errno
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.txt"
+            source.write_text("synthetic input\n", encoding="utf-8")
+            plan = root / "plan.json"
+            plan.touch()
+            plan.chmod(0o640)
+            args = ("import", str(source), str(root / "destination"), "--plan", str(plan))
+            for code in sorted({errno.ENOTSUP, errno.EOPNOTSUPP}):
+                with self.subTest(errno=code):
+                    with mock.patch("prompt_generator.cli.os.listxattr", side_effect=OSError(code, "unsupported"), create=True):
+                        status, _, error = self.invoke(*args)
+                    self.assertEqual(status, 0, error)
+                    self.assertEqual(plan.stat().st_mode & 0o777, 0o640)
+
+            def unrelated_attributes(path, *, follow_symlinks):
+                attributes = ["user.acl_note"]
+                if path == root:
+                    attributes.append("system.posix_acl_access")
+                return attributes
+
+            with mock.patch("prompt_generator.cli.os.listxattr", side_effect=unrelated_attributes, create=True):
+                status, _, error = self.invoke(*args)
+            self.assertEqual(status, 0, error)
+            with mock.patch("prompt_generator.cli.os.listxattr", side_effect=PermissionError(errno.EACCES, "denied"), create=True):
+                status, _, error = self.invoke(*args)
+            self.assertEqual(status, 2)
+            self.assertIn("cannot check access control", error)
 
     def test_plan_output_requires_real_ancestor_directories(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

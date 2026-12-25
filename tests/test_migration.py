@@ -14,6 +14,29 @@ from prompt_generator.migration import (
 
 
 class MigrationTests(unittest.TestCase):
+    def test_macos_system_alias_paths_are_normalized(self):
+        import sys
+
+        for root in ("tmp", "var", "etc"):
+            with self.subTest(root=root), mock.patch.object(sys, "platform", "darwin"):
+                alias = Path("/") / root
+                with mock.patch.object(Path, "readlink", return_value=Path("private") / root):
+                    path = migration._reject_symlink_components(alias / "example.json")
+                self.assertEqual(path, Path("/private") / root / "example.json")
+
+    def test_macos_unexpected_root_link_is_still_refused(self):
+        import stat
+        import sys
+        from types import SimpleNamespace
+
+        with (
+            mock.patch.object(sys, "platform", "darwin"),
+            mock.patch.object(Path, "readlink", return_value=Path("unexpected")),
+            mock.patch.object(Path, "lstat", return_value=SimpleNamespace(st_mode=stat.S_IFLNK)),
+            self.assertRaisesRegex(UnsafeMigrationPathError, "symlink"),
+        ):
+            migration._reject_symlink_components(Path("/tmp/example.json"))
+
     def test_dry_run_then_copy_preserves_source_and_verifies(self):
         with tempfile.TemporaryDirectory() as root:
             source = Path(root) / "source"
