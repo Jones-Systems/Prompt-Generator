@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import time
 from typing import Any, Iterable, Mapping
 
 from .contracts import canonical_json_bytes, parse_json_bytes
@@ -180,6 +181,10 @@ def _root(path: Path, *, exists: bool) -> Path:
     return absolute
 
 
+def _raise_walk_error(error: OSError) -> None:
+    raise MigrationError(f"cannot read source directory: {error}") from error
+
+
 def _source_files(source: Path) -> tuple[tuple[Path, str], ...]:
     source = _root(source, exists=True)
     if source.is_file():
@@ -187,7 +192,7 @@ def _source_files(source: Path) -> tuple[tuple[Path, str], ...]:
     if not source.is_dir():
         raise MigrationError(f"source is not a regular file or directory: {source}")
     result: list[tuple[Path, str]] = []
-    for current, dirs, files in os.walk(source, followlinks=False):
+    for current, dirs, files in os.walk(source, onerror=_raise_walk_error, followlinks=False):
         current_path = Path(current)
         dirs.sort()
         for name in dirs:
@@ -218,7 +223,14 @@ def _destination_target(source: Path, destination: Path, relative: str) -> tuple
     if destination.exists() and not destination.is_dir():
         raise MigrationError(f"directory source requires directory destination: {destination}")
     root = _root(destination, exists=False)
+    if root != source and root.is_relative_to(source):
+        raise UnsafeMigrationPathError(f"destination must be outside the source: {root}")
     return root, root / relative
+
+
+def _reject_target_in_source(source: Path, path: Path, target: Path) -> None:
+    if source.is_dir() and target != path and target.is_relative_to(source):
+        raise UnsafeMigrationPathError(f"target must be outside the source: {target}")
 
 
 def _safe_target(root: Path, target: Path) -> None:
@@ -241,7 +253,12 @@ def _safe_target(root: Path, target: Path) -> None:
     if target.exists():
         if not target.is_file():
             raise MigrationError(f"destination target is not a regular file: {target}")
-        if stat.S_ISREG(target.lstat().st_mode) and target.lstat().st_nlink > 1:
+        for _ in range(10):
+            # A concurrent apply holds a second link only between link and unlink.
+            if target.lstat().st_nlink == 1:
+                break
+            time.sleep(0.01)
+        else:
             raise UnsafeMigrationPathError(f"hard-linked destination target: {target}")
 
 
@@ -260,6 +277,8 @@ def _identity(data: bytes) -> tuple[str | None, int | None, str | None]:
         return None, None, "prompt_id is not text"
     if revision is not None and (isinstance(revision, bool) or not isinstance(revision, int)):
         return prompt_id, None, "revision is not an integer"
+    if revision is not None and revision < 1:
+        return prompt_id, None, "revision is not a positive integer" if prompt_id is not None else None
     return prompt_id, revision, None
 
 
@@ -288,6 +307,7 @@ def dry_run_import(
         identity, revision, error = _identity(data)
         target = explicit_target if source_root.is_file() else destination_root / relative
         _safe_target(destination_root, target)
+        _reject_target_in_source(source_root, path, target)
         collision = None
         action = "copy"
         if target.exists():
@@ -361,6 +381,7 @@ def _planned_source_snapshot(
         ).as_posix()
         if item.target != expected_target:
             raise MigrationError(f"migration plan target changed: {item.target}")
+        _reject_target_in_source(expected_source_root, path, Path(item.target))
         if item.action not in {"copy", "unchanged"}:
             raise MigrationError(f"migration plan action is not applicable: {item.action}")
         if item.collision is not None or item.error is not None:

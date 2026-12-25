@@ -1,3 +1,5 @@
+import errno
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -125,14 +127,115 @@ class MigrationTests(unittest.TestCase):
             plan = dry_run_import(source, destination)
             destination.mkdir()
 
+            publish = migration._publish_no_clobber
+
             def race(temporary: Path, target: Path) -> bool:
                 target.write_bytes(b"racer")
-                return False
+                return publish(temporary, target)
 
             with mock.patch.object(migration, "_publish_no_clobber", side_effect=race):
                 with self.assertRaises(MigrationCollisionError):
                     copy_then_verify(source, destination, plan=plan)
             self.assertEqual((destination / "payload.txt").read_bytes(), b"racer")
+            self.assertEqual([path.name for path in destination.iterdir()], ["payload.txt"])
+
+    def test_documented_unsafe_sources_and_targets_fail_closed(self):
+        document = b'{"prompt_id":"prj_00000000000000000000000000000001:A1","revision":1}\n'
+        for case in ("malformed-json", "duplicate-identity", "hardlinked-target", "source-symlink"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                root_path = Path(root)
+                source = root_path / "source"
+                destination = root_path / "destination"
+                source.mkdir()
+                destination.mkdir()
+                (source / "a.json").write_bytes(document)
+                if case == "malformed-json":
+                    (source / "b.json").write_bytes(b'{"prompt_id":')
+                elif case == "duplicate-identity":
+                    (source / "b.json").write_bytes(document)
+                elif case == "hardlinked-target":
+                    (destination / "a.json").write_bytes(document)
+                    (root_path / "other.json").hardlink_to(destination / "a.json")
+                else:
+                    (root_path / "outside.txt").write_bytes(b"outside")
+                    (source / "b.txt").symlink_to(root_path / "outside.txt")
+                before = sorted(destination.iterdir())
+                with self.assertRaises(MigrationError):
+                    copy_then_verify(source, destination)
+                self.assertEqual(sorted(destination.iterdir()), before)
+
+    def test_unreadable_source_directory_stops_the_plan(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "source"
+            (source / "locked").mkdir(parents=True)
+            (source / "a.txt").write_bytes(b"a")
+            (source / "locked" / "b.txt").write_bytes(b"b")
+            real_scandir = os.scandir
+
+            def scandir(path):
+                if Path(path).name == "locked":
+                    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                return real_scandir(path)
+
+            # A mock keeps the check meaningful when the suite runs as root.
+            with mock.patch.object(os, "scandir", side_effect=scandir):
+                with self.assertRaisesRegex(MigrationError, "cannot read source directory.*locked"):
+                    dry_run_import(source, Path(root) / "destination")
+
+    def test_destination_inside_source_is_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "source"
+            source.mkdir()
+            (source / "a.txt").write_bytes(b"a")
+            with self.assertRaises(UnsafeMigrationPathError):
+                dry_run_import(source, source / "out")
+            self.assertEqual([item.name for item in source.iterdir()], ["a.txt"])
+            for accepted in (source, Path(root) / "source-copy"):
+                self.assertTrue(copy_then_verify(source, accepted).verified)
+
+    def test_target_inside_source_is_rejected_when_planning_and_applying(self):
+        with tempfile.TemporaryDirectory() as root:
+            destination = Path(root) / "project"
+            source = destination / "prompts"
+            (source / "prompts").mkdir(parents=True)
+            (source / "prompts" / "x.txt").write_bytes(b"x")
+            with self.assertRaises(UnsafeMigrationPathError):
+                dry_run_import(source, destination)
+            with mock.patch.object(migration, "_reject_target_in_source"):
+                plan = dry_run_import(source, destination)
+            with self.assertRaises(UnsafeMigrationPathError):
+                copy_then_verify(source, destination, plan=plan)
+            self.assertFalse((source / "x.txt").exists())
+
+    def test_non_positive_revision_is_an_error_only_for_a_prompt(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "source"
+            source.mkdir()
+            (source / "config.json").write_bytes(b'{"name":"config","revision":0}\n')
+            report = dry_run_import(source, Path(root) / "destination")
+            self.assertTrue(report.ok)
+            self.assertNotIn("revision", report.to_dict()["items"][0])
+            (source / "prompt.json").write_bytes(b'{"prompt_id":"synthetic:A1","revision":0}\n')
+            report = dry_run_import(source, Path(root) / "destination")
+            self.assertFalse(report.ok)
+            self.assertEqual(report.collisions[0].error, "revision is not a positive integer")
+
+    def test_concurrent_apply_link_window_is_not_a_hard_linked_target(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "source"
+            destination = Path(root) / "destination"
+            source.mkdir()
+            (source / "a.txt").write_bytes(b"a")
+            copy_then_verify(source, destination)
+            other = destination / ".migration-other"
+            os.link(destination / "a.txt", other)
+            with mock.patch.object(migration.time, "sleep", side_effect=lambda _: other.unlink()):
+                applied = copy_then_verify(source, destination)
+            self.assertEqual([item.action for item in applied.items], ["unchanged"])
+            os.link(destination / "a.txt", other)
+            with mock.patch.object(migration.time, "sleep"):
+                with self.assertRaisesRegex(UnsafeMigrationPathError, "hard-linked"):
+                    dry_run_import(source, destination)
 
 
 if __name__ == "__main__":

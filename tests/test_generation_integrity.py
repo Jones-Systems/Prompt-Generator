@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
+from prompt_generator import generation
 from prompt_generator.catalog import PromptCatalog
+from prompt_generator.cli import _dispatch_ledger_lock
 from prompt_generator.generation import (
     BEGIN_MARKER,
     END_MARKER,
+    GenerationBusy,
     GenerationStore,
     RenderError,
     parse_prompt_markdown,
@@ -18,7 +23,7 @@ from prompt_generator.generation import (
     render_prompt,
 )
 from prompt_generator.contracts import canonical_json_bytes, canonical_json_loads
-from prompt_generator.integrity import payload_and_file_integrity
+from prompt_generator.integrity import atomic_write_bytes, payload_and_file_integrity
 from prompt_generator.identity import project_id_from_seed, qualify_prompt_id
 from prompt_generator.paths import PathSafetyError, rooted_path, safe_relative_path
 
@@ -64,6 +69,24 @@ class RenderingTests(unittest.TestCase):
         self.assertEqual(parse_prompt_markdown(raw), prompt())
         self.assertIn(b"```json\n", raw)
 
+    def test_fence_grows_past_payload_backticks(self):
+        document = prompt(title="Synthetic ````` implementation")
+        raw = render_prompt(document)
+        self.assertIn(b"\n``````json\n", raw)
+        self.assertEqual(parse_prompt_markdown(raw), document)
+
+    def test_prompt_text_may_mention_document_markers(self):
+        for marker in (BEGIN_MARKER, END_MARKER):
+            with self.subTest(marker=marker):
+                document = prompt(title=f"Explain {marker} to a reader")
+                self.assertEqual(parse_prompt_markdown(render_prompt(document)), document)
+
+    def test_prompt_text_cannot_add_a_marker_line(self):
+        for separator in ("\u2028", "\u2029", "\x85"):
+            document = prompt(outcome={"summary": f"a{separator}{END_MARKER}{separator}b", "success_criteria": ["checked"]})
+            with self.subTest(separator=separator), self.assertRaisesRegex(RenderError, document["prompt_id"]):
+                render_prompt(document)
+
     def test_malformed_markers_and_fences_are_rejected(self):
         raw = render_prompt(prompt())
         with self.assertRaises(RenderError):
@@ -80,6 +103,46 @@ class PathTests(unittest.TestCase):
             safe_relative_path("a\\b")
         with self.assertRaises(PathSafetyError):
             safe_relative_path("e\u0301")
+        for reserved in ("CON", "nul.txt", "a/Lpt1"):
+            with self.subTest(reserved=reserved), self.assertRaises(PathSafetyError):
+                safe_relative_path(reserved)
+
+    def test_linked_output_targets_are_never_replaced(self):
+        for link in (Path.symlink_to, Path.hardlink_to):
+            with self.subTest(link=link.__name__), tempfile.TemporaryDirectory() as directory:
+                original = Path(directory) / "original"
+                original.write_bytes(b"original")
+                target = Path(directory) / "target"
+                link(target, original)
+                with self.assertRaises(PathSafetyError):
+                    atomic_write_bytes(target, b"replaced", replace=True)
+                self.assertEqual(target.read_bytes(), b"original")
+
+    def test_interrupted_write_leaves_no_temporary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target"
+            target.write_bytes(b"original")
+            with mock.patch.object(os, "fsync", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    atomic_write_bytes(target, b"replaced", replace=True)
+            self.assertEqual([item.name for item in Path(directory).iterdir()], ["target"])
+            self.assertEqual(target.read_bytes(), b"original")
+
+    def test_published_write_succeeds_when_the_directory_cannot_be_opened(self):
+        real_open = os.open
+
+        def no_directory(path, flags, *args, **kwargs):
+            if flags & os.O_DIRECTORY:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(os, "open", side_effect=no_directory):
+                atomic_write_bytes(Path(directory) / "target", b"written")
+                store = GenerationStore(Path(directory) / "generated")
+                result = store.publish(PromptCatalog([prompt()]))
+            self.assertEqual((Path(directory) / "target").read_bytes(), b"written")
+            self.assertEqual(store.read_current().generation_id, result.generation_id)
 
     def test_symlink_escape_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -111,6 +174,127 @@ class SnapshotTests(unittest.TestCase):
             index = (result.snapshot / "index.json").read_bytes()
             self.assertEqual(parse_prompt_markdown((result.snapshot / "prompts" / PROJECT / "A1" / "r1.md").read_bytes()), prompt())
             self.assertEqual(__import__("prompt_generator.contracts", fromlist=["canonical_json_loads"]).canonical_json_loads(manifest)["files"], __import__("prompt_generator.contracts", fromlist=["canonical_json_loads"]).canonical_json_loads(index)["files"])
+
+    def test_second_generation_is_byte_identical_in_any_record_order(self):
+        def tree(root):
+            return {str(path.relative_to(root)): path.read_bytes() for path in sorted(Path(root).rglob("*")) if path.is_file()}
+
+        records = [prompt(), prompt(revision=2), prompt("B1")]
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            store = GenerationStore(first)
+            store.publish(PromptCatalog(records))
+            expected = tree(first)
+            store.publish(PromptCatalog(records))
+            self.assertEqual(tree(first), expected)
+            GenerationStore(second).publish(PromptCatalog(reversed(records)))
+            self.assertEqual(tree(second), expected)
+
+    def test_failed_publication_keeps_prior_current_readable(self):
+        write = generation.atomic_write_bytes
+
+        def interrupted(path, data, **options):
+            if Path(path).name == "manifest.json":
+                raise OSError("synthetic interruption")
+            return write(path, data, **options)
+
+        def corrupted(path, data, **options):
+            return write(path, data + b"x" if Path(path).name == "r1.md" else data, **options)
+
+        for fault in (interrupted, corrupted):
+            with self.subTest(fault=fault.__name__), tempfile.TemporaryDirectory() as directory:
+                catalog = PromptCatalog([prompt()])
+                store = GenerationStore(directory)
+                first = store.publish(catalog)
+                with mock.patch.object(generation, "atomic_write_bytes", side_effect=fault):
+                    with self.assertRaises((OSError, generation.GenerationError)):
+                        store.publish(PromptCatalog([prompt(title="Changed")]))
+                self.assertEqual(store.read_current().generation_id, first.generation_id)
+                self.assertTrue(store.check(catalog).valid)
+
+    def test_failed_lock_acquisition_leaves_no_lock(self):
+        for error, expected in ((OSError(errno.ENOSPC, "No space left on device"), GenerationBusy), (KeyboardInterrupt(), KeyboardInterrupt)):
+            with self.subTest(expected=expected.__name__), tempfile.TemporaryDirectory() as directory:
+                store = GenerationStore(directory)
+                with mock.patch.object(os, "fsync", side_effect=error), self.assertRaises(expected):
+                    store.publish(PromptCatalog([prompt()]))
+                self.assertFalse(store.lock_path.exists())
+                store.publish(PromptCatalog([prompt()]))
+
+    def test_release_keeps_a_lock_taken_by_someone_else(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lock"
+            for release in (generation._GenerationLock(path), _dispatch_ledger_lock(str(path.with_suffix("")))):
+                with self.subTest(release=type(release).__name__):
+                    with release:
+                        held, = Path(directory).iterdir()
+                        held.unlink()
+                        held.write_bytes(b"another holder")
+                    self.assertEqual(held.read_bytes(), b"another holder")
+                    held.unlink()
+
+    def test_first_use_tolerates_a_concurrent_creator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "generated"
+            real_mkdir = Path.mkdir
+
+            def raced(path, *args, **kwargs):
+                real_mkdir(path, parents=True, exist_ok=True)
+                return real_mkdir(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "mkdir", autospec=True, side_effect=raced):
+                store = GenerationStore(root)
+            self.assertTrue(store.generations.is_dir())
+
+    def test_recovery_reports_lock_leftovers_and_unusable_current(self):
+        def statuses(store):
+            return {(item.path, item.status) for item in store.recover().actionable}
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = GenerationStore(directory)
+            result = store.publish(PromptCatalog([prompt()]))
+            self.assertEqual(statuses(store), set())
+            store.lock_path.touch()
+            (store.root / ".CURRENT.tmp-0").touch()
+            self.assertEqual(statuses(store), {(".generation.lock", "lock-present"), (".CURRENT.tmp-0", "interrupted")})
+            self.assertTrue(store.lock_path.exists())
+            store.lock_path.unlink()
+            (store.root / ".CURRENT.tmp-0").unlink()
+
+            os.link(store.current_path, store.root / "other")
+            self.assertEqual(statuses(store), {("CURRENT", "invalid-current")})
+            (store.root / "other").unlink()
+
+            missing = "0" * 64
+            self.assertNotEqual(missing, result.generation_id)
+            store.current_path.unlink()
+            store.current_path.write_bytes(missing.encode("ascii") + b"\n")
+            self.assertEqual(statuses(store), {("CURRENT", "invalid-current")})
+
+    def test_metadata_must_match_byte_for_byte(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = GenerationStore(directory)
+            result = store.publish(PromptCatalog([prompt()]))
+            for name in ("manifest.json", "index.json"):
+                with self.subTest(name=name):
+                    path = result.snapshot / name
+                    original = path.read_bytes()
+                    path.chmod(0o644)
+                    path.write_bytes(original.replace(b'"schema_version":1', b'"schema_version":true'))
+                    self.assertNotEqual(path.read_bytes(), original)
+                    self.assertFalse(store.check().valid)
+                    path.write_bytes(original)
+                    self.assertTrue(store.check().valid)
+
+    def test_republishing_validates_the_current_snapshot_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = GenerationStore(directory)
+            catalog = PromptCatalog([prompt()])
+            store.publish(catalog)
+            for records, expected in (([prompt()], 1), ([prompt(title="Changed")], 2)):
+                with self.subTest(expected=expected):
+                    with mock.patch.object(store, "_validate_snapshot", wraps=store._validate_snapshot) as validate:
+                        store.publish(PromptCatalog(records))
+                    self.assertEqual(validate.call_count, expected)
 
     def test_stale_catalog_does_not_replace_prior_current(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -24,7 +24,7 @@ from .contracts import (
 )
 from .dispatch import DispatchLedger, DispatchRecord, DispatchRequest
 from .generation import GenerationStore, parse_prompt_markdown
-from .integrity import atomic_write_bytes, sha256_digest
+from .integrity import atomic_write_bytes, release_lock_file, sha256_digest
 from .identity import validate_prompt_id
 from .migration import (
     MigrationItem,
@@ -69,16 +69,24 @@ _GENERATION_PROMPT_FIELDS = {
 _UNSET = object()
 
 
-@contextmanager
-def _dispatch_ledger_lock(path: str):
-    """Serialize one complete dispatch ledger load/check/write operation."""
+def _dispatch_ledger_target(path: str) -> Path:
+    """Return a local ledger path whose existing parent is a real directory."""
 
     if path == "-":
         raise CLIError("dispatch ledger must be a local path")
     target = Path(path)
     parent = target.parent
-    if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
+    if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
         raise CLIError(f"dispatch ledger parent is not a real directory: {parent}")
+    return target
+
+
+@contextmanager
+def _dispatch_ledger_lock(path: str):
+    """Serialize one complete dispatch ledger load/check/write operation."""
+
+    target = _dispatch_ledger_target(path)
+    parent = target.parent
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.with_name(target.name + ".lock")
@@ -89,7 +97,7 @@ def _dispatch_ledger_lock(path: str):
     try:
         fd = os.open(lock_path, flags, 0o600)
     except FileExistsError as exc:
-        raise CLIError(f"dispatch ledger is busy: {path}") from exc
+        raise CLIError(f"dispatch ledger is busy: {path} (lock file: {lock_path})") from exc
     except OSError as exc:
         raise CLIError(f"cannot lock dispatch ledger: {path}") from exc
     try:
@@ -97,13 +105,13 @@ def _dispatch_ledger_lock(path: str):
         os.fsync(fd)
         yield
     finally:
-        os.close(fd)
-        try:
-            lock_path.unlink()
-        except FileNotFoundError:
-            pass
+        release_lock_file(fd, lock_path)
+
+
 def _read_bytes(path: str) -> bytes:
     if path == "-":
+        if sys.stdin is None:
+            raise CLIError("standard input is closed")
         return sys.stdin.buffer.read()
     target = Path(path)
     if target.is_symlink() or not target.exists() or not target.is_file():
@@ -145,7 +153,18 @@ def _write_bytes(path: str, data: bytes, *, expected: bytes | None | object = _U
 
 
 def _emit(value: Any) -> None:
-    sys.stdout.buffer.write(canonical_json_bytes(value))
+    if sys.stdout is None:
+        raise CLIError("standard output is closed")
+    sys.stdout.flush()
+    # Write to the raw stream and honour short writes: with PYTHONUNBUFFERED
+    # the buffer already is the raw file, and one write() may be partial.
+    stream = getattr(sys.stdout.buffer, "raw", sys.stdout.buffer)
+    remaining = memoryview(canonical_json_bytes(value))
+    while remaining:
+        written = stream.write(remaining)
+        if not written:
+            raise CLIError("standard output did not accept the complete result")
+        remaining = remaining[written:]
 
 
 def _digest(value: Any) -> str:
@@ -309,9 +328,10 @@ def _validate_migration_report(value: Any) -> dict[str, Any]:
             raise CLIError("migration item size must be a non-negative integer")
         if not _valid_digest(item_value["source_digest"]):
             raise CLIError("migration item source_digest must be sha256")
-        if "identity" in item_value and item_value["identity"] is not None and not isinstance(item_value["identity"], str):
-            raise CLIError("migration item identity must be text when supplied")
-        if "revision" in item_value and item_value["revision"] is not None:
+        for field in ("identity", "collision", "error"):
+            if field in item_value and not isinstance(item_value[field], str):
+                raise CLIError(f"migration item {field} must be text when supplied")
+        if "revision" in item_value:
             _strict_positive_integer(item_value["revision"], name="migration item revision")
         if item_value["action"] not in {"copy", "copied", "unchanged", "collision"}:
             raise CLIError(f"unsupported migration item action: {item_value['action']!r}")
@@ -323,6 +343,8 @@ def _validate_migration_report(value: Any) -> dict[str, Any]:
         if not isinstance(document["provenance"], Mapping):
             raise CLIError("migration report provenance must be an object")
         _migration_provenance_from_value(document["provenance"])
+    if document["ok"] != (not document["collisions"] and all("error" not in item for item in document["items"])):
+        raise CLIError("migration report ok flag does not match its contents")
     return dict(document)
 
 
@@ -382,13 +404,10 @@ def _migration_report_from_value(value: Mapping[str, Any]) -> MigrationReport:
     if provenance_value is not None and not isinstance(provenance_value, Mapping):
         raise CLIError("migration report provenance must be an object")
     provenance = _migration_provenance_from_value(provenance_value)
-    report = MigrationReport(
+    return MigrationReport(
         document["source_root"], document["destination_root"], document["dry_run"],
         items, collisions, provenance, document["source_preserved"], document["verified"],
     )
-    if report.ok != document["ok"]:
-        raise CLIError("migration report ok flag does not match its contents")
-    return report
 
 
 def _validate_value(raw: bytes, kind: str | None, *, source_name: str = "input") -> tuple[str, Any]:
@@ -430,10 +449,11 @@ def _validate_value(raw: bytes, kind: str | None, *, source_name: str = "input")
 
 
 def _load_catalog(path: str) -> PromptCatalog:
-    kind, value = _validate_value(_read_bytes(path), "catalog", source_name=path)
-    if kind != "catalog":
-        raise CLIError("catalog input did not contain a catalog contract")
-    return PromptCatalog.from_dict(value)
+    value = _read_json(path)
+    try:
+        return PromptCatalog.from_dict(value)
+    except (ContractError, ValueError, KeyError, TypeError) as exc:
+        raise CLIError(f"invalid catalog contract: {exc}") from exc
 
 
 def _read_store(root: str) -> GenerationStore:
@@ -458,7 +478,8 @@ def _run_validate(args: argparse.Namespace) -> int:
 
 def _run_generate(args: argparse.Namespace) -> int:
     root = _resolve_option(args.output, args.root_option, name="output")
-    result = GenerationStore(root).publish(_load_catalog(args.catalog))
+    catalog = _load_catalog(args.catalog)
+    result = GenerationStore(root).publish(catalog)
     _emit({
         "generation_id": result.generation_id,
         "generation_digest": result.generation_digest,
@@ -470,8 +491,8 @@ def _run_generate(args: argparse.Namespace) -> int:
 
 
 def _run_check(args: argparse.Namespace) -> int:
-    catalog_path = _resolve_option(args.catalog_positional, args.catalog, name="catalog") if (args.catalog_positional or args.catalog) else None
-    catalog = _load_catalog(catalog_path) if catalog_path else None
+    catalog_path = _resolve_option(args.catalog_positional, args.catalog, name="catalog") if (args.catalog_positional is not None or args.catalog is not None) else None
+    catalog = _load_catalog(catalog_path) if catalog_path is not None else None
     report = _read_store(args.root).check(catalog)
     _emit(report.to_dict())
     return 0 if report.valid and not report.stale else 1
@@ -527,12 +548,12 @@ def _load_dispatch_request(args: argparse.Namespace) -> DispatchRequest:
         "revision": args.revision,
         "carrier": {"carrier_id": args.carrier_id, "dispatchable": args.dispatchable, "kind": args.carrier_kind},
     }
+    if not args.payload_digest and not args.payload:
+        raise CLIError("dispatch request requires --payload or --payload-digest")
     if args.payload_digest:
         value["payload_digest"] = args.payload_digest
-    elif args.payload:
+    if args.payload:
         value["payload"] = args.payload
-    else:
-        raise CLIError("dispatch request requires --payload or --payload-digest")
     if args.source_revision:
         value["source_revision"] = args.source_revision
     if args.lineage:
@@ -543,37 +564,33 @@ def _load_dispatch_request(args: argparse.Namespace) -> DispatchRequest:
         raise CLIError(f"invalid dispatch request: {exc}") from exc
 
 
-def _load_dispatch_ledger(path: str) -> DispatchLedger:
-    target = Path(path)
-    if not target.exists():
-        return DispatchLedger()
-    value = _read_json(path)
+def _load_dispatch_ledger(path: str) -> tuple[DispatchLedger, bytes | None]:
+    target = _dispatch_ledger_target(path)
+    if not target.exists() and not target.is_symlink():
+        return DispatchLedger(), None
+    raw = _read_bytes(path)
     try:
-        return DispatchLedger.from_dict(value)
+        return DispatchLedger.from_dict(canonical_json_loads(raw)), raw
     except (ValueError, KeyError, TypeError) as exc:
         raise CLIError(f"invalid dispatch ledger: {exc}") from exc
 
 
 def _run_dispatch(args: argparse.Namespace, *, record: bool) -> int:
     ledger_path = _resolve_option(args.ledger, args.ledger_option, name="ledger")
+    _dispatch_ledger_target(ledger_path)
+    request = _load_dispatch_request(args)
+    if not record:
+        # Ledger replacement is atomic, so a read-only check needs no lock.
+        ledger, _ = _load_dispatch_ledger(ledger_path)
+        decision = ledger.check(request)
+        _emit(decision.to_dict())
+        return 0 if decision.allowed else 1
     with _dispatch_ledger_lock(ledger_path):
-        target = Path(ledger_path)
-        if target.is_symlink():
-            raise CLIError(f"input is not a safe regular file: {ledger_path}")
-        expected = _read_bytes(ledger_path) if target.exists() else None
-        ledger = _load_dispatch_ledger(ledger_path)
-        request = _load_dispatch_request(args)
-        if not record:
-            decision = ledger.check(request)
-            result = decision.to_dict()
-            status = 0 if decision.allowed else 1
-        else:
-            entry = ledger.record(request)
-            _write_bytes(ledger_path, ledger.to_bytes(), expected=expected)
-            result = {"record": entry.to_dict(), "ledger": ledger.to_dict()}
-            status = 0
-    _emit(result)
-    return status
+        ledger, expected = _load_dispatch_ledger(ledger_path)
+        entry = ledger.record(request)
+        _write_bytes(ledger_path, ledger.to_bytes(), expected=expected)
+    _emit({"record": entry.to_dict(), "ledger": ledger.to_dict()})
+    return 0
 
 
 def _load_provenance(path: str | None) -> MigrationProvenance | None:
@@ -587,11 +604,25 @@ def _load_provenance(path: str | None) -> MigrationProvenance | None:
     return _migration_provenance_from_value(value)
 
 
+def _is_replaceable_plan(data: bytes) -> bool:
+    """Allow a new plan to replace only an empty file or an earlier plan."""
+
+    if not data:
+        return True
+    try:
+        value = parse_json_bytes(data)
+    except ContractError:
+        return False
+    return isinstance(value, Mapping) and value.get("kind") == "migration-report" and value.get("dry_run") is True
+
+
 def _run_migration(args: argparse.Namespace) -> int:
     if args.apply and args.dry_run:
         raise CLIError("--apply and --dry-run are mutually exclusive")
     if not args.apply and not args.dry_run:
         args.dry_run = True
+    if args.plan == "":
+        raise CLIError("--plan requires a path")
     provenance = _load_provenance(args.provenance)
     plan = dry_run_import(args.source, args.destination, provenance=provenance)
     plan_bytes = plan.to_bytes()
@@ -604,6 +635,10 @@ def _run_migration(args: argparse.Namespace) -> int:
             raise CLIError("migration plan must be outside the source")
         if plan_path.exists() and any(plan_path.samefile(item.source) for item in plan.items):
             raise CLIError("migration plan must not alias a source file")
+        if any(Path(item.target).is_relative_to(plan_path.resolve()) for item in plan.items):
+            raise CLIError("migration plan must not take the path of a destination file")
+        if plan_path.exists() and not _is_replaceable_plan(_read_bytes(args.plan)):
+            raise CLIError("migration plan would replace a file that is not a migration plan")
         _write_bytes(args.plan, plan_bytes)
     if args.apply:
         if args.plan:

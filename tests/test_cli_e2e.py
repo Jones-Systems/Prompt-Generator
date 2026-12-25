@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -48,6 +51,17 @@ def prompt() -> dict[str, object]:
     }
 
 
+def dispatch_request(*, revision: int = 1) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "kind": "dispatch-request",
+        "prompt_id": qualify_prompt_id(PROJECT, "A1"),
+        "revision": revision,
+        "carrier": {"carrier_id": "synthetic-carrier", "kind": "markdown", "dispatchable": False},
+        "payload": "synthetic payload",
+    }
+
+
 class CLIE2ETests(unittest.TestCase):
     def invoke(self, *args: str) -> tuple[int, str, str]:
         output = io.BytesIO()
@@ -69,10 +83,36 @@ class CLIE2ETests(unittest.TestCase):
             self.assertEqual(self.invoke("validate", str(catalog_path), "--kind", "catalog")[0], 0)
             self.assertEqual(self.invoke("generate", str(catalog_path), str(generated))[0], 0)
             self.assertEqual(self.invoke("check", str(generated), "--catalog", str(catalog_path))[0], 0)
-            self.assertEqual(self.invoke("lookup", str(catalog_path), f"{PROJECT}:A1")[0], 0)
-            self.assertEqual(self.invoke("search", str(catalog_path), "bounded")[0], 0)
-            self.assertEqual(self.invoke("manifest", str(generated))[0], 0)
-            self.assertEqual(self.invoke("index", str(generated))[0], 0)
+            for args, field, expected in (
+                (("lookup", str(catalog_path), f"{PROJECT}:A1"), "prompt_id", f"{PROJECT}:A1"),
+                (("search", str(catalog_path), "bounded"), "count", 1),
+                (("manifest", str(generated)), "kind", "generation-manifest"),
+                (("index", str(generated)), "kind", "generation-index"),
+                (("recovery", str(generated), "--dry-run"), "dry_run", True),
+            ):
+                with self.subTest(command=args[0]):
+                    status, output, _ = self.invoke(*args)
+                    self.assertEqual(status, 0)
+                    self.assertEqual(canonical_json_loads(output)[field], expected)
+
+            changed = root / "changed.json"
+            changed.write_bytes(PromptCatalog([{**prompt(), "title": "Changed"}], catalog_id="synthetic").to_bytes())
+            self.assertNotEqual(self.invoke("check", str(generated), "--catalog", str(changed))[0], 0)
+
+    def test_module_entry_point_matches_the_cli(self) -> None:
+        environment = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+        with tempfile.TemporaryDirectory() as directory:
+            catalog_path = Path(directory) / "catalog.json"
+            catalog_path.write_bytes(PromptCatalog([prompt()], catalog_id="synthetic").to_bytes())
+            for path, valid in ((catalog_path, True), (Path(directory) / "missing.json", False)):
+                with self.subTest(valid=valid):
+                    command = ("validate", str(path), "--kind", "catalog")
+                    completed = subprocess.run(
+                        [sys.executable, "-m", "prompt_generator", *command],
+                        env=environment, capture_output=True, encoding="utf-8", timeout=60,
+                    )
+                    self.assertEqual((completed.returncode, completed.stdout), self.invoke(*command)[:2])
+                    self.assertEqual(completed.returncode == 0, valid)
 
     def test_negative_unknown_field_and_duplicate_dispatch_are_nonzero(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -167,6 +207,92 @@ class CLIE2ETests(unittest.TestCase):
             self.assertIn("plan", apply.call_args.kwargs)
             self.assertIsNotNone(apply.call_args.kwargs["plan"])
 
+    def test_dispatch_check_reads_without_locking_or_creating_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            request = root_path / "request.json"
+            request.write_bytes(canonical_json_bytes(dispatch_request()))
+            missing = root_path / "missing" / "ledger.json"
+            status, output, error = self.invoke("dispatch", "check", str(missing), str(request))
+            self.assertEqual(status, 0, error)
+            self.assertTrue(canonical_json_loads(output)["allowed"])
+            self.assertFalse(missing.parent.exists())
+
+            status, _, error = self.invoke("dispatch", "check", str(request / "ledger.json"), str(request))
+            self.assertEqual(status, 2)
+            self.assertIn("not a real directory", error)
+
+            ledger = root_path / "ledger.json"
+            self.assertEqual(self.invoke("dispatch", "record", str(ledger), str(request))[0], 0)
+            lock = root_path / "ledger.json.lock"
+            lock.touch()
+            self.assertEqual(self.invoke("dispatch", "check", str(ledger), str(request))[0], 1)
+            status, _, error = self.invoke("dispatch", "record", str(ledger), str(request))
+            self.assertEqual(status, 2)
+            self.assertIn(str(lock), error)
+            self.assertTrue(lock.exists())
+
+    def test_result_is_written_completely_or_reported(self) -> None:
+        class Partial(io.RawIOBase):
+            def __init__(self, limit: int) -> None:
+                self.received = b""
+                self.limit = limit
+
+            def writable(self) -> bool:
+                return True
+
+            def write(self, data: object) -> int | None:
+                chunk = bytes(data)[: min(7, self.limit - len(self.received))]
+                self.received += chunk
+                return len(chunk) or None
+
+        with tempfile.TemporaryDirectory() as root:
+            catalog = Path(root) / "catalog.json"
+            catalog.write_bytes(PromptCatalog([prompt()]).to_bytes())
+            _, expected, _ = self.invoke("validate", str(catalog))
+            for limit, status in ((len(expected) + 1, 0), (20, 2)):
+                raw = Partial(limit)
+                stream = mock.Mock(buffer=raw)
+                errors = io.StringIO()
+                with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(errors):
+                    self.assertEqual(main(["validate", str(catalog)]), status, errors.getvalue())
+                self.assertEqual(raw.received.decode("utf-8"), expected[:limit])
+
+    def test_empty_option_values_do_not_skip_the_requested_check(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            catalog = root_path / "catalog.json"
+            catalog.write_bytes(PromptCatalog([prompt()]).to_bytes())
+            generated = root_path / "generated"
+            self.assertEqual(self.invoke("generate", str(catalog), str(generated))[0], 0)
+            self.assertEqual(self.invoke("check", str(generated), "--catalog", "")[0], 2)
+            source = root_path / "source.txt"
+            source.write_bytes(b"source")
+            target = root_path / "target.txt"
+            self.assertEqual(self.invoke("import", str(source), str(target), "--apply", "--plan", "")[0], 2)
+            self.assertFalse(target.exists())
+
+    def test_generate_without_a_valid_catalog_creates_no_root(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            generated = Path(root) / "generated"
+            self.assertEqual(self.invoke("generate", str(Path(root) / "missing.json"), str(generated))[0], 2)
+            self.assertFalse(generated.exists())
+
+    def test_migration_report_validation_matches_the_public_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            source = root_path / "source.txt"
+            source.write_bytes(b"source")
+            plan = root_path / "plan.json"
+            self.assertEqual(self.invoke("import", str(source), str(root_path / "target.txt"), "--plan", str(plan))[0], 0)
+            self.assertEqual(self.invoke("validate", str(plan))[0], 0)
+            document = canonical_json_loads(plan.read_bytes())
+            for change in ({"ok": False}, *({"items": [{**document["items"][0], **field}]} for field in (
+                {"identity": None}, {"revision": None}, {"collision": 1}, {"error": []},
+            ))):
+                plan.write_bytes(canonical_json_bytes({**document, **change}))
+                self.assertEqual(self.invoke("validate", str(plan))[0], 2, change)
+
     def test_positive_source_preserving_migration_and_exact_plan(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -180,6 +306,63 @@ class CLIE2ETests(unittest.TestCase):
             self.assertEqual(self.invoke("import", str(source), str(destination), "--apply", "--plan", str(plan))[0], 0)
             self.assertEqual((source / "prompt.txt").read_bytes(), original)
             self.assertEqual((destination / "prompt.txt").read_bytes(), original)
+
+    def test_dry_run_plan_replaces_only_an_empty_file_or_an_earlier_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            source = root_path / "source"
+            destination = root_path / "destination"
+            source.mkdir()
+            destination.mkdir()
+            (source / "a.txt").write_bytes(b"source")
+            kept = {
+                destination / "a.txt": b"destination",
+                root_path / "notes.txt": b"notes",
+                root_path / "ledger.json": b'{"kind":"dispatch-ledger"}\n',
+                root_path / "applied.json": b'{"dry_run":false,"kind":"migration-report"}\n',
+            }
+            for path, data in kept.items():
+                path.write_bytes(data)
+                status, _, error = self.invoke("import", str(source), str(destination), "--dry-run", "--plan", str(path))
+                self.assertEqual(status, 2)
+                self.assertIn("migration plan", error)
+                self.assertEqual(path.read_bytes(), data)
+            status, _, _ = self.invoke("import", str(source), str(root_path / "new"), "--dry-run", "--plan", str(root_path / "new" / "a.txt"))
+            self.assertEqual(status, 2)
+            self.assertFalse((root_path / "new").exists())
+            plan = root_path / "plan.json"
+            plan.touch()
+            for expected in (1, 1):
+                status, _, _ = self.invoke("import", str(source), str(destination), "--dry-run", "--plan", str(plan))
+                self.assertEqual(status, expected)
+            (destination / "a.txt").unlink()
+            status, _, _ = self.invoke("import", str(source), str(destination), "--dry-run", "--plan", str(plan))
+            self.assertEqual(status, 0)
+            status, _, _ = self.invoke("import", str(source), str(destination), "--apply", "--plan", str(plan))
+            self.assertEqual(status, 0)
+
+    def test_colliding_or_altered_plan_is_nonzero_and_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            destination = root / "destination"
+            source.mkdir()
+            (source / "prompt.txt").write_bytes(b"synthetic inert prompt text\n")
+            plan = root / "plan.json"
+            arguments = ("import", str(source), str(destination))
+            self.assertEqual(self.invoke(*arguments, "--dry-run", "--plan", str(plan))[0], 0)
+            altered = canonical_json_loads(plan.read_bytes())
+            altered["provenance"] = {"source": "other", "source_revision": "other", "imported": True}
+            plan.write_bytes(canonical_json_bytes(altered))
+            self.assertNotEqual(self.invoke(*arguments, "--apply", "--plan", str(plan))[0], 0)
+            self.assertFalse(destination.exists())
+
+            destination.mkdir()
+            (destination / "prompt.txt").write_bytes(b"different\n")
+            for flags in (("--dry-run",), ("--apply",)):
+                with self.subTest(flags=flags):
+                    self.assertNotEqual(self.invoke(*arguments, *flags)[0], 0)
+            self.assertEqual((destination / "prompt.txt").read_bytes(), b"different\n")
 
     def test_dry_run_plan_cannot_replace_or_modify_source(self) -> None:
         cases = ("same", "normalized", "symlink", "ancestor-symlink", "hardlink", "within-source", "new-in-source")
