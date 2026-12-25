@@ -137,13 +137,13 @@ class RepositoryBinding:
     workspace: str | None = None
 
     def __post_init__(self) -> None:
-        if _OPAQUE_BINDING_RE.fullmatch(self.binding_id) is None:
+        if not isinstance(self.binding_id, str) or _OPAQUE_BINDING_RE.fullmatch(self.binding_id) is None:
             raise IdentityError(f"invalid repository binding ID: {self.binding_id!r}")
-        if _REPOSITORY_RE.fullmatch(self.repository) is None:
+        if not isinstance(self.repository, str) or _REPOSITORY_RE.fullmatch(self.repository) is None:
             raise IdentityError(f"invalid repository: {self.repository!r}")
-        if _BRANCH_RE.fullmatch(self.branch) is None:
+        if not isinstance(self.branch, str) or _BRANCH_RE.fullmatch(self.branch) is None:
             raise IdentityError(f"invalid branch: {self.branch!r}")
-        if self.delivery not in {"task-branch", "draft-pr", "local"}:
+        if self.delivery not in ("task-branch", "draft-pr", "local"):
             raise IdentityError(f"invalid delivery type: {self.delivery!r}")
         for name, value in (("root", self.root), ("base", self.base), ("head", self.head), ("workspace", self.workspace)):
             if value is not None and (not isinstance(value, str) or not value.strip()):
@@ -165,12 +165,17 @@ class RepositoryBinding:
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "RepositoryBinding":
         allowed = {"binding_id", "repository", "branch", "delivery", "root", "base", "head", "workspace"}
+        if not isinstance(value, Mapping):
+            raise IdentityError("repository binding must be an object")
+        missing = {"binding_id", "repository", "branch", "delivery"} - set(value)
+        if missing:
+            raise IdentityError(f"missing repository binding field(s): {sorted(missing)}")
         unknown = set(value) - allowed
         if unknown:
             raise IdentityError(f"unknown repository binding field(s): {sorted(unknown)}")
         return cls(
             binding_id=value["binding_id"], repository=value["repository"], branch=value["branch"],
-            delivery=value.get("delivery", "task-branch"), root=value.get("root"),
+            delivery=value["delivery"], root=value.get("root"),
             base=value.get("base"), head=value.get("head"), workspace=value.get("workspace"),
         )
 
@@ -227,7 +232,7 @@ class IdentityRegistry:
         return project
 
     def create_project(self, title: str, *, project_id: str | None = None) -> ProjectRecord:
-        record = ProjectRecord(project_id or new_project_id(), title)
+        record = ProjectRecord(new_project_id() if project_id is None else project_id, title)
         self.register(record)
         return record
 
@@ -258,14 +263,15 @@ class IdentityRegistry:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "IdentityRegistry":
-        if set(value) != {"schema_version", "kind", "projects"}:
+        if not isinstance(value, Mapping) or set(value) != {"schema_version", "kind", "projects"}:
             raise IdentityError("identity registry has unknown or missing fields")
-        if value["schema_version"] != 1 or value["kind"] != "identity-registry":
+        if type(value["schema_version"]) is not int or value["schema_version"] != 1 or value["kind"] != "identity-registry":
             raise IdentityError("unsupported identity registry version")
+        if not isinstance(value["projects"], list):
+            raise IdentityError("identity registry projects must be an array")
         projects = []
         for item in value["projects"]:
-            allowed = {"project_id", "title", "bindings"}
-            if set(item) - allowed or not {"project_id", "title", "bindings"} <= set(item):
+            if not isinstance(item, Mapping) or set(item) != {"project_id", "title", "bindings"} or not isinstance(item["bindings"], list):
                 raise IdentityError("malformed project record")
             projects.append(ProjectRecord(item["project_id"], item["title"], tuple(RepositoryBinding.from_dict(binding) for binding in item["bindings"])))
         return cls(projects)

@@ -30,7 +30,13 @@ class CatalogError(ContractError):
 
 def _copy_json(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return {str(key): _copy_json(child) for key, child in value.items()}
+        result = {}
+        for key, child in value.items():
+            name = str(key)
+            if name in result:
+                raise CatalogError("catalog copy would create a duplicate field name")
+            result[name] = _copy_json(child)
+        return result
     if isinstance(value, list):
         return [_copy_json(child) for child in value]
     return value
@@ -38,7 +44,12 @@ def _copy_json(value: Any) -> Any:
 
 def _validate_prompt_invariants(document: Mapping[str, Any]) -> dict[str, Any]:
     validate_contract(document, "prompt")
-    result = _copy_json(document)
+    return _check_prompt_cross_fields(_copy_json(document))
+
+
+def _check_prompt_cross_fields(result: dict[str, Any]) -> dict[str, Any]:
+    """Check what the schema cannot express on an already schema-valid copy."""
+
     project_id, local_id = split_prompt_id(result["prompt_id"])
     if result["local_id"] != local_id:
         raise CatalogError("local_id must match the qualified prompt_id")
@@ -72,13 +83,13 @@ def validate_prompt(document: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def validate_catalog(document: Mapping[str, Any]) -> dict[str, Any]:
-    validate_contract(document, "catalog")
     result = _copy_json(document)
+    validate_contract(result, "catalog")
     seen: set[tuple[str, int]] = set()
     prompt_ids: set[str] = set()
     aliases: dict[str, str] = {}
-    for raw_prompt in result["prompts"]:
-        prompt = _validate_prompt_invariants(raw_prompt)
+    for prompt in result["prompts"]:
+        _check_prompt_cross_fields(prompt)
         key = (prompt["prompt_id"], prompt["revision"])
         if key in seen:
             raise CatalogError(f"duplicate prompt revision: {key[0]} r{key[1]}")
@@ -98,7 +109,6 @@ def validate_catalog(document: Mapping[str, Any]) -> dict[str, Any]:
         if existing is not None and existing != target:
             raise CatalogError(f"alias collision: {alias}")
         aliases[alias] = target
-    result["prompts"] = [_validate_prompt_invariants(prompt) for prompt in result["prompts"]]
     return result
 
 
@@ -159,6 +169,7 @@ class PromptCatalog:
         self.catalog_id = catalog_id
         self.generator_version = generator_version
         self._records: dict[tuple[str, int], PromptRecord] = {}
+        self._latest: dict[str, int] = {}
         self._aliases: dict[str, str] = {}
         for record in records:
             self.add(record)
@@ -177,8 +188,11 @@ class PromptCatalog:
         if key in self._records:
             raise CatalogError(f"duplicate prompt revision: {item.prompt_id} r{item.revision}")
         for alias in item.aliases:
-            self._add_alias(alias, item.prompt_id)
+            self._check_alias(alias, item.prompt_id)
+        for alias in item.aliases:
+            self._aliases[alias] = item.prompt_id
         self._records[key] = item
+        self._latest[item.prompt_id] = max(item.revision, self._latest.get(item.prompt_id, 0))
         return item
 
     def add_prompt(self, **fields: Any) -> PromptRecord:
@@ -187,26 +201,26 @@ class PromptCatalog:
     def add_alias(self, alias: str, prompt_id: str) -> None:
         validate_identifier(alias, field="catalog alias")
         validate_prompt_id(prompt_id)
-        if (prompt_id, 1) not in self._records and not any(key[0] == prompt_id for key in self._records):
+        if prompt_id not in self._latest:
             raise CatalogError(f"cannot alias unknown prompt: {prompt_id}")
         self._add_alias(alias, prompt_id)
 
-    def _add_alias(self, alias: str, prompt_id: str) -> None:
+    def _check_alias(self, alias: str, prompt_id: str) -> None:
         existing = self._aliases.get(alias)
         if existing is not None and existing != prompt_id:
             raise CatalogError(f"alias collision: {alias}")
+
+    def _add_alias(self, alias: str, prompt_id: str) -> None:
+        self._check_alias(alias, prompt_id)
         self._aliases[alias] = prompt_id
 
     def lookup(self, prompt_id: str, revision: int | None = None) -> PromptRecord:
         target = self._aliases.get(prompt_id, prompt_id)
-        if target != prompt_id and revision is None:
-            revision = max(key[1] for key in self._records if key[0] == target)
         validate_prompt_id(target)
         if revision is None:
-            revisions = [key[1] for key in self._records if key[0] == target]
-            if not revisions:
+            revision = self._latest.get(target)
+            if revision is None:
                 raise CatalogError(f"unknown prompt ID: {target}")
-            revision = max(revisions)
         if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
             raise CatalogError("revision must be a positive integer")
         try:

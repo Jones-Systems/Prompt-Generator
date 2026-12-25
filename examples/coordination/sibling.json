@@ -4,6 +4,7 @@
   "mode": "sibling",
   "coordinator": "synthetic-coordinator",
   "participants": ["synthetic-coordinator", "catalog-builder"],
+  "required_participants": ["catalog-builder"],
   "gates": {"catalog-builder": "pass"},
   "public": true,
   "dispatchable": false
