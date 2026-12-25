@@ -37,3 +37,5 @@ Each entry preserves the original severity and blocking effect. Evidence and rec
 Re-review at `d335ce3865d27840683e6ea51dcbc756eb846143` closed all original findings. Correctness source `/root/pg_correctness_review` then reported `PG-CR-009` (P1, blocking: empty review notes broke emitted-ledger round trips; review/CLI cone) and `PG-CR-010` (P2, blocking: duplicate gate IDs could suppress failure; coordination cone). Security source `/root/pg_security_review` reported no remaining P0–P2 security/privacy finding. `PG-CR-009` and `PG-CR-010` are remediated by `5d9a2c4fe48b2fda68b06930479ee0b6c740a9f7`; exact-revision confirmation is pending.
 
 The security review's test-evidence caveat was reconciled directly: the forbidden `Personal-Info` literal is absent from the reviewed `docs/security.md`. Final exact re-review identity is recorded in the owning draft PR because a Git commit cannot embed its own OID.
+
+Update 2026-12-25: the owning pull request is PR #1, merged 2026-09-29. Its description holds the final review results; it does not list `PG-CR-009` or `PG-CR-010` individually.

@@ -26,4 +26,5 @@ prompt_generator = ["py.typed", "templates/*.md", "schemas/*.json"]
 
 [tool.pytest.ini_options]
 addopts = "-ra"
+pythonpath = ["src"]
 testpaths = ["tests"]
