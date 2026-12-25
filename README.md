@@ -72,5 +72,12 @@ deployment, release, and merge are outside this package.
 
 The public workflow is local to `ubuntu-latest`, uses pinned public actions,
 `uv 0.12.5`, read-only repository permissions, synthetic fixtures, serial
-tests, and a serial package build. It does not use shared private workflows,
-secrets, or private repository fetches.
+tests, and a serial package build. Every run executes the tests; only nightly
+and manual runs build and smoke-test the package. The workflow does not use
+shared private workflows, secrets, or private repository fetches.
+
+Run the same tests from the repository root:
+
+```text
+uv run --python 3.13 python -m unittest discover -s tests
+```

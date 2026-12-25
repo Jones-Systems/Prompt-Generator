@@ -16,8 +16,8 @@ from prompt_generator.migration import (
 class MigrationTests(unittest.TestCase):
     def test_dry_run_then_copy_preserves_source_and_verifies(self):
         with tempfile.TemporaryDirectory() as root:
-            source = Path(root) / "source"
-            destination = Path(root) / "destination"
+            source = Path(root).resolve() / "source"
+            destination = Path(root).resolve() / "destination"
             source.mkdir()
             original = b'{"prompt_id":"prj_00000000000000000000000000000001:A1","revision":1}\n'
             (source / "prompt.json").write_bytes(original)
@@ -31,8 +31,8 @@ class MigrationTests(unittest.TestCase):
 
     def test_different_existing_target_is_reported_and_not_overwritten(self):
         with tempfile.TemporaryDirectory() as root:
-            source = Path(root) / "source"
-            destination = Path(root) / "destination"
+            source = Path(root).resolve() / "source"
+            destination = Path(root).resolve() / "destination"
             source.mkdir()
             destination.mkdir()
             (source / "payload.txt").write_text("source", encoding="utf-8")
@@ -45,7 +45,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_single_file_destination_preserves_explicit_rename(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source.txt"
             destination = root_path / "renamed.txt"
             source.write_bytes(b"source")
@@ -59,7 +59,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_symlink_component_is_rejected_without_following_escape(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source"
             outside = root_path / "outside"
             source.mkdir()
@@ -74,7 +74,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_apply_uses_exact_plan_without_recomputing(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source"
             destination = root_path / "destination"
             source.mkdir()
@@ -88,7 +88,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_source_mutation_after_plan_is_rejected_before_publication(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source"
             destination = root_path / "destination"
             source.mkdir()
@@ -103,7 +103,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_new_source_file_after_plan_is_rejected_before_publication(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source"
             destination = root_path / "destination"
             source.mkdir()
@@ -117,7 +117,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_race_collision_never_clobbers_competing_target(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source"
             destination = root_path / "destination"
             source.mkdir()

@@ -138,7 +138,7 @@ class CLIE2ETests(unittest.TestCase):
 
     def test_dispatch_lock_and_saved_migration_plan_binding(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             request = root / "request.json"
             request.write_bytes(canonical_json_bytes({
                 "schema_version": 1,
@@ -169,7 +169,7 @@ class CLIE2ETests(unittest.TestCase):
 
     def test_positive_source_preserving_migration_and_exact_plan(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             source = root / "source"
             destination = root / "destination"
             source.mkdir()
