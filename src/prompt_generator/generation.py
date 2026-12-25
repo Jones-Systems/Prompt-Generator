@@ -21,11 +21,15 @@ from .integrity import (
     IntegrityError,
     IntegrityRecord,
     atomic_write_bytes,
+    fsync_directory,
     payload_and_file_integrity,
+    release_lock_file,
     sha256_digest,
+    discard_temporary_file,
 )
 from .paths import (
     PathSafetyError,
+    assert_directory_ancestors,
     assert_regular_output,
     assert_root_directory,
     rooted_path,
@@ -117,7 +121,10 @@ def render_prompt(prompt: PromptRecord | Mapping[str, Any]) -> bytes:
     """
 
     record = _as_prompt_record(prompt)
-    payload = prompt_payload_bytes(record)
+    return _render_payload(record, prompt_payload_bytes(record))
+
+
+def _render_payload(record: PromptRecord, payload: bytes) -> bytes:
     fence = adaptive_fence(payload).encode("ascii")
     metadata = (
         f"<!-- prompt-generator:schema-version=1 -->\n"
@@ -140,8 +147,11 @@ def render_prompt(prompt: PromptRecord | Mapping[str, Any]) -> bytes:
         + PAYLOAD_END_MARKER.encode("ascii") + b"\n"
         + END_MARKER.encode("ascii") + b"\n"
     )
-    if result.count(BEGIN_MARKER.encode("ascii")) != 1 or result.count(END_MARKER.encode("ascii")) != 1:
-        raise RenderError("generated markers are not paired exactly once")
+    # Only a whole line is a marker; prompt text may mention one.  Decoded
+    # splitlines() also covers readers that split on Unicode separators.
+    lines = result.decode("utf-8").splitlines()
+    if lines.count(BEGIN_MARKER) != 1 or lines.count(END_MARKER) != 1:
+        raise RenderError(f"generated markers are not paired exactly once: {record.prompt_id}")
     return result
 
 
@@ -224,7 +234,7 @@ def parse_prompt_markdown(document: bytes | bytearray | str) -> dict[str, Any]:
         raise RenderError("prompt payload byte count is malformed") from exc
     if metadata["payload-digest"] != sha256_digest(payload):
         raise RenderError("prompt payload digest does not match")
-    if render_prompt(record) != raw:
+    if _render_payload(record, payload) != raw:
         raise RenderError("prompt Markdown is not canonical for its payload")
     return record.to_dict()
 
@@ -299,23 +309,27 @@ class _GenerationLock:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         flags |= getattr(os, "O_NOFOLLOW", 0)
         try:
+            assert_directory_ancestors(self.path)
             self.fd = os.open(self.path, flags, 0o600)
-            os.write(self.fd, b"prompt-generator generation lock\n")
-            os.fsync(self.fd)
         except FileExistsError as exc:
             raise GenerationBusy(f"generation lock already exists: {self.path}") from exc
         except OSError as exc:
-            raise GenerationBusy(f"unable to acquire generation lock: {self.path}") from exc
+            raise GenerationBusy(f"unable to acquire generation lock: {self.path}: {exc.strerror}") from exc
+        try:
+            os.write(self.fd, b"prompt-generator generation lock\n")
+            os.fsync(self.fd)
+        except BaseException as exc:
+            # __exit__ does not run when __enter__ fails, so release here.
+            self.__exit__(None, None, None)
+            if isinstance(exc, OSError):
+                raise GenerationBusy(f"unable to acquire generation lock: {self.path}: {exc.strerror}") from exc
+            raise
         return self
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            pass
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            release_lock_file(fd, self.path)
 
 
 def _clone(value: Any) -> Any:
@@ -331,18 +345,17 @@ class GenerationStore:
 
     def __init__(self, root: str | os.PathLike[str]) -> None:
         self.root = Path(root)
-        if self.root.exists() or self.root.is_symlink():
-            if self.root.is_symlink() or not self.root.is_dir():
-                raise PathSafetyError("generation root must be a real directory")
-        else:
-            self.root.mkdir(parents=True)
+        if not self.root.exists() and not self.root.is_symlink():
+            self.root.mkdir(parents=True, exist_ok=True)
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise PathSafetyError("generation root must be a real directory")
         self.root = assert_root_directory(self.root)
         self.generations = self.root / GENERATIONS_DIRNAME
-        if self.generations.exists() or self.generations.is_symlink():
-            if self.generations.is_symlink() or not self.generations.is_dir():
-                raise PathSafetyError(".generations must be a real directory")
-        else:
-            self.generations.mkdir(mode=0o755)
+        if not self.generations.exists() and not self.generations.is_symlink():
+            assert_directory_ancestors(self.generations)
+            self.generations.mkdir(mode=0o755, exist_ok=True)
+        if self.generations.is_symlink() or not self.generations.is_dir():
+            raise PathSafetyError(".generations must be a real directory")
         self.current_path = self.root / CURRENT_FILENAME
         self.lock_path = self.root / LOCK_FILENAME
 
@@ -370,7 +383,7 @@ class GenerationStore:
         )
         for record in catalog.records:
             payload = prompt_payload_bytes(record)
-            rendered = render_prompt(record)
+            rendered = _render_payload(record, payload)
             project_id = safe_component(record.project_id, field="project ID")
             local_id = safe_component(record.local_id, field="local prompt ID")
             relative = f"prompts/{project_id}/{local_id}/r{record.revision}.md"
@@ -389,20 +402,27 @@ class GenerationStore:
             prompt_records.append({key: entry[key] for key in ("prompt_id", "revision", "path", "payload_bytes", "payload_sha256", "whole_file_bytes", "whole_file_sha256")})
         return output_bytes, file_records, prompt_records
 
-    def _basis(self, catalog: PromptCatalog, file_records: list[dict[str, Any]]) -> str:
+    @staticmethod
+    def _catalog_digest(file_records: list[dict[str, Any]]) -> str:
+        # _outputs lists catalog.json first, so its payload digest is the
+        # catalog digest without serializing the catalog again.
+        return file_records[0]["payload_sha256"]
+
+    @classmethod
+    def _basis(cls, file_records: list[dict[str, Any]]) -> str:
         basis = {
             "schema_version": GENERATION_SCHEMA_VERSION,
             "kind": "generation-basis",
             "generator_version": GENERATOR_VERSION,
-            "catalog_digest": catalog.digest(),
+            "catalog_digest": cls._catalog_digest(file_records),
             "files": file_records,
         }
         return sha256_digest(canonical_json_bytes(basis))[7:]
 
-    @staticmethod
+    @classmethod
     def _manifest(
+        cls,
         generation_id: str,
-        catalog: PromptCatalog,
         file_records: list[dict[str, Any]],
         prompt_records: list[dict[str, Any]],
     ) -> dict[str, Any]:
@@ -411,15 +431,15 @@ class GenerationStore:
             "kind": "generation-manifest",
             "generator_version": GENERATOR_VERSION,
             "generation_id": generation_id,
-            "catalog_digest": catalog.digest(),
+            "catalog_digest": cls._catalog_digest(file_records),
             "files": _clone(file_records),
             "prompts": _clone(prompt_records),
         }
 
-    @staticmethod
+    @classmethod
     def _index(
+        cls,
         generation_id: str,
-        catalog: PromptCatalog,
         file_records: list[dict[str, Any]],
         prompt_records: list[dict[str, Any]],
     ) -> dict[str, Any]:
@@ -428,7 +448,7 @@ class GenerationStore:
             "kind": "generation-index",
             "generator_version": GENERATOR_VERSION,
             "generation_id": generation_id,
-            "catalog_digest": catalog.digest(),
+            "catalog_digest": cls._catalog_digest(file_records),
             "files": _clone(file_records),
             "prompts": _clone(prompt_records),
         }
@@ -439,10 +459,10 @@ class GenerationStore:
         catalog_object = self._catalog(catalog)
         with _GenerationLock(self.lock_path):
             output_bytes, file_records, prompt_records = self._outputs(catalog_object)
-            generation_id = self._basis(catalog_object, file_records)
+            generation_id = self._basis(file_records)
             snapshot = self.generations / generation_id
-            manifest = self._manifest(generation_id, catalog_object, file_records, prompt_records)
-            index = self._index(generation_id, catalog_object, file_records, prompt_records)
+            manifest = self._manifest(generation_id, file_records, prompt_records)
+            index = self._index(generation_id, file_records, prompt_records)
             if snapshot.exists() or snapshot.is_symlink():
                 if snapshot.is_symlink() or not snapshot.is_dir():
                     raise SnapshotError(f"generation directory collision: {generation_id}")
@@ -452,23 +472,22 @@ class GenerationStore:
                 if temporary.exists() or temporary.is_symlink():
                     raise SnapshotError("temporary generation path collision")
                 try:
+                    assert_directory_ancestors(temporary)
                     temporary.mkdir(mode=0o755)
                     (temporary / "prompts").mkdir(mode=0o755)
                     for relative, data in output_bytes.items():
                         target = temporary / relative
+                        assert_directory_ancestors(target)
                         target.parent.mkdir(parents=True, exist_ok=True)
                         atomic_write_bytes(target, data, replace=False, mode=0o444)
                     atomic_write_bytes(temporary / "manifest.json", canonical_json_bytes(manifest), mode=0o444)
                     atomic_write_bytes(temporary / "index.json", canonical_json_bytes(index), mode=0o444)
                     self._validate_snapshot(temporary, expected_generation_id=generation_id)
                     self._freeze_snapshot(temporary)
+                    assert_directory_ancestors(snapshot)
                     os.replace(temporary, snapshot)
                     temporary = None  # type: ignore[assignment]
-                    directory_fd = os.open(self.generations, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
+                    fsync_directory(self.generations)
                 finally:
                     if temporary is not None and temporary.exists():
                         self._leave_unreachable(temporary)
@@ -497,23 +516,25 @@ class GenerationStore:
             raise SnapshotError("invalid generation ID")
         if self.current_path.exists() or self.current_path.is_symlink():
             old_id = self._read_current_id()
-            self._validate_snapshot(self.generations / old_id, expected_generation_id=old_id)
+            if old_id != generation_id:  # publish() has just validated its own snapshot
+                self._validate_snapshot(self.generations / old_id, expected_generation_id=old_id)
             assert_regular_output(self.current_path, allow_existing=True)
         temporary = self.root / f".{CURRENT_FILENAME}.tmp-{secrets.token_hex(8)}"
+        temporary_info = None
+
+        def record_publication(info: os.stat_result) -> None:
+            nonlocal temporary_info
+            temporary_info = info
+
         try:
-            atomic_write_bytes(temporary, (generation_id + "\n").encode("ascii"), mode=0o444)
+            atomic_write_bytes(temporary, (generation_id + "\n").encode("ascii"), mode=0o444,
+                               _record_publication=record_publication)
+            assert_directory_ancestors(self.current_path)
             os.replace(temporary, self.current_path)
-            directory_fd = os.open(self.root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
+            fsync_directory(self.root)
         finally:
-            if temporary.exists():
-                try:
-                    temporary.unlink()
-                except FileNotFoundError:
-                    pass
+            if temporary_info is not None:
+                discard_temporary_file(temporary, temporary_info)
 
     def _read_current_id(self) -> str:
         if not self.current_path.exists() or self.current_path.is_symlink():
@@ -567,8 +588,18 @@ class GenerationStore:
         items: list[RecoveryItem] = []
         try:
             current = self._read_current_id()
-        except (GenerationError, OSError) as exc:
+        except (GenerationError, PathSafetyError, OSError) as exc:
             items.append(RecoveryItem(CURRENT_FILENAME, "invalid-current", str(exc)))
+        try:
+            names = sorted(item.name for item in self.root.iterdir())
+        except OSError as exc:
+            items.append(RecoveryItem(".", "unavailable", str(exc)))
+            names = []
+        for name in names:
+            if name == LOCK_FILENAME:
+                items.append(RecoveryItem(name, "lock-present", "a publisher is running or was interrupted; the lock is never removed automatically"))
+            elif name.startswith((f".{CURRENT_FILENAME}.tmp-", ".prompt-write-")):
+                items.append(RecoveryItem(name, "interrupted", "temporary pointer of a running or interrupted publisher"))
         try:
             children = sorted(self.generations.iterdir(), key=lambda item: item.name)
         except OSError as exc:
@@ -596,6 +627,8 @@ class GenerationStore:
             else:
                 status = "orphaned-complete"
             items.append(RecoveryItem(relative, status, "validated complete snapshot"))
+        if current is not None and all(item.status != "current" for item in items):
+            items.append(RecoveryItem(CURRENT_FILENAME, "invalid-current", f"CURRENT names a missing or invalid generation: {current}"))
         return RecoveryReport(str(self.root), True, tuple(items))
 
     def recover(self, *, dry_run: bool = True) -> RecoveryReport:
@@ -611,8 +644,10 @@ class GenerationStore:
             if path.is_symlink() or not path.is_file() or path.lstat().st_nlink != 1:
                 raise SnapshotError(f"snapshot metadata is not a safe regular file: {path}")
         try:
-            manifest = canonical_json_loads(manifest_path.read_bytes())
-            index = canonical_json_loads(index_path.read_bytes())
+            manifest_bytes = manifest_path.read_bytes()
+            index_bytes = index_path.read_bytes()
+            manifest = canonical_json_loads(manifest_bytes)
+            index = canonical_json_loads(index_bytes)
             catalog_value = canonical_json_loads(catalog_path.read_bytes())
         except Exception as exc:
             raise SnapshotError(f"snapshot metadata is not canonical JSON: {snapshot}") from exc
@@ -643,13 +678,13 @@ class GenerationStore:
             catalog = PromptCatalog.from_dict(catalog_value)
         except Exception as exc:
             raise SnapshotError("catalog snapshot is invalid") from exc
-        if manifest.get("catalog_digest") != catalog.digest():
-            raise SnapshotError("catalog digest does not match manifest")
         try:
             expected_outputs, expected_file_records, expected_prompt_records = self._outputs(catalog)
         except Exception as exc:
             raise SnapshotError("validated catalog cannot produce expected outputs") from exc
-        expected_generation_id = self._basis(catalog, expected_file_records)
+        if manifest.get("catalog_digest") != self._catalog_digest(expected_file_records):
+            raise SnapshotError("catalog digest does not match manifest")
+        expected_generation_id = self._basis(expected_file_records)
         if generation_id != expected_generation_id:
             raise SnapshotError("snapshot generation basis does not match validated catalog")
         files = manifest.get("files")
@@ -659,6 +694,10 @@ class GenerationStore:
             raise SnapshotError("manifest files do not match validated catalog outputs")
         if manifest.get("prompts") != expected_prompt_records:
             raise SnapshotError("manifest prompts do not match validated catalog outputs")
+        # Compare bytes as well: True == 1 in Python, but not in the contract.
+        for actual_metadata, build in ((manifest_bytes, self._manifest), (index_bytes, self._index)):
+            if actual_metadata != canonical_json_bytes(build(generation_id, expected_file_records, expected_prompt_records)):
+                raise SnapshotError("snapshot metadata bytes do not match validated catalog outputs")
         # ``manifest.json`` and ``index.json`` are self-describing metadata
         # and are intentionally not entries in their own file list.  The
         # catalog is a generated output and therefore is listed exactly once.
@@ -690,7 +729,7 @@ class GenerationStore:
                 raise SnapshotError(f"whole-file integrity mismatch for {relative}")
             if entry.get("kind") == "prompt":
                 actual_prompt_paths.add(relative)
-                parsed = parse_prompt_markdown(target.read_bytes())
+                parsed = parse_prompt_markdown(actual_bytes)
                 payload = prompt_payload_bytes(parsed)
                 try:
                     expected_payload = IntegrityRecord(entry["payload_bytes"], entry["payload_sha256"])
