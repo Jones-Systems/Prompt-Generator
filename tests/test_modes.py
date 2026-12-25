@@ -130,5 +130,16 @@ class ModeContractTests(unittest.TestCase):
         )
 
 
+    def test_unknown_mode_field_names_are_printable_and_bounded(self):
+        document = fixture("level-1.v1.json")
+        document["extra\n" + "c" * 1000] = True
+        with self.assertRaises(ModeValidationError) as caught:
+            validate_mode(document)
+        message = str(caught.exception)
+        self.assertTrue(message.isprintable())
+        self.assertIn(r"extra\n", message)
+        self.assertLess(len(message), 256)
+
+
 if __name__ == "__main__":
     unittest.main()

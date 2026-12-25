@@ -11,16 +11,19 @@ from prompt_generator.contracts import (
     PrivateReferenceError,
     PrivateReferenceRequest,
     PrivateReferenceResult,
+    SchemaValidationError,
     UnsupportedVersionError,
     canonical_json_bytes,
     canonical_json_loads,
     CANONICAL_WORKFLOWS,
     SCHEMA_RESOURCE_FILES,
+    parse_json_bytes,
     schema_bytes,
     schema_digest,
     schema_manifest,
     schema_resource,
     schema_for,
+    validate_contract,
 )
 from prompt_generator.identity import (
     IdentityError,
@@ -87,6 +90,58 @@ class CanonicalContractTests(unittest.TestCase):
         self.assertNotIn("value", request.to_dict())
         self.assertNotIn("value", result.to_dict())
         self.assertEqual(error.to_dict()["code"], "denied")
+
+    def test_excess_json_nesting_is_a_contract_error(self):
+        import sys
+
+        depth = sys.getrecursionlimit() + 1
+        for raw in (b"[" * depth + b"]" * depth, b'{"x":' * depth + b"0" + b"}" * depth):
+            with self.assertRaisesRegex(CanonicalJSONError, "JSON nesting is too deep"):
+                parse_json_bytes(raw)
+        value = []
+        for _ in range(depth):
+            value = [value]
+        with self.assertRaisesRegex(CanonicalJSONError, "JSON nesting is too deep"):
+            canonical_json_bytes(value)
+
+    def test_json_validation_memory_tracks_input_size(self):
+        import subprocess
+        import sys
+
+        subprocess.run([sys.executable, "-BW", "error", "-c", """
+import json
+import tracemalloc
+from prompt_generator.contracts import parse_json_bytes
+
+document = {}
+for _ in range(160):
+    document = {"k" * 2048: document}
+raw = json.dumps(document).encode("utf-8")
+tracemalloc.start()
+baseline, _ = tracemalloc.get_traced_memory()
+tracemalloc.reset_peak()
+parse_json_bytes(raw)
+_, peak = tracemalloc.get_traced_memory()
+assert peak - baseline < 10 * len(raw), (peak - baseline, len(raw))
+"""], check=True)
+
+    def test_field_names_in_contract_errors_are_printable_and_bounded(self):
+        field = "extra\n" + "c" * 1000
+        pair = json.dumps(field) + ":0"
+        duplicate = f"{{{pair},{pair}}}".encode("utf-8")
+        operations = (
+            (SchemaValidationError, lambda: validate_contract(prompt(**{field: 1}), "prompt")),
+            (CanonicalJSONError, lambda: canonical_json_bytes({field: [0.5]})),
+            (DuplicateKeyError, lambda: parse_json_bytes(duplicate)),
+        )
+        for error, operation in operations:
+            with self.subTest(error=error):
+                with self.assertRaises(error) as caught:
+                    operation()
+                message = str(caught.exception)
+                self.assertTrue(message.isprintable())
+                self.assertIn(r"extra\n", message)
+                self.assertLess(len(message), 256)
 
 
 class SchemaResourceTests(unittest.TestCase):

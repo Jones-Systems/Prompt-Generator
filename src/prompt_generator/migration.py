@@ -16,7 +16,9 @@ import stat
 import tempfile
 from typing import Any, Iterable, Mapping
 
+from . import integrity
 from .contracts import canonical_json_bytes, parse_json_bytes
+from .paths import _macos_root_alias
 
 
 class MigrationError(ValueError):
@@ -142,25 +144,21 @@ def _coerce_provenance(value: MigrationProvenance | Mapping[str, Any] | None) ->
     )
 
 
-def _absolute_path(path: Path) -> Path:
-    """Return an absolute lexical path without following symlinks."""
-
-    return Path(os.path.abspath(os.fspath(path)))
-
-
 def _reject_symlink_components(path: Path) -> Path:
-    """Reject every existing symlink component before any path is used.
+    """Bind a local path without following user-controlled symlinks."""
 
-    ``Path.resolve`` is deliberately not used here.  Resolving first would
-    turn a destination containing a link into an apparently valid path below
-    the link target, which is exactly the escape this module must reject.
-    Missing components are allowed for destinations and are checked again
-    immediately before publication.
-    """
-
-    absolute = _absolute_path(path)
-    cursor = Path(absolute.parts[0])
-    for part in absolute.parts[1:]:
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if absolute.anchor == "//":
+        raise UnsafeMigrationPathError("ambiguous double-leading path separator")
+    bound = _macos_root_alias(absolute)
+    if bound != absolute and ".." in absolute.parts:
+        raise UnsafeMigrationPathError("symlink path component before parent traversal")
+    cursor = Path(bound.anchor)
+    parts = bound.parts[1:]
+    for index, part in enumerate(parts):
+        if part == "..":
+            cursor = cursor.parent
+            continue
         cursor /= part
         try:
             mode = cursor.lstat().st_mode
@@ -170,8 +168,9 @@ def _reject_symlink_components(path: Path) -> Path:
             raise MigrationError(f"cannot inspect path: {cursor}") from exc
         if stat.S_ISLNK(mode):
             raise UnsafeMigrationPathError(f"symlink path component is not allowed: {cursor}")
-    return absolute
-
+        if index < len(parts) - 1 and not stat.S_ISDIR(mode):
+            raise UnsafeMigrationPathError(f"path ancestor is not a real directory: {cursor}")
+    return cursor
 
 def _root(path: Path, *, exists: bool) -> Path:
     absolute = _reject_symlink_components(path)
@@ -395,6 +394,9 @@ def _publish_no_clobber(temporary: Path, target: Path) -> bool:
     race.  The temporary name is removed after a successful publication.
     """
 
+    from .paths import assert_directory_ancestors
+
+    assert_directory_ancestors(target)
     try:
         os.link(temporary, target)
     except FileExistsError:
@@ -464,8 +466,11 @@ def copy_then_verify(
             continue
         fd, temporary = tempfile.mkstemp(prefix=".migration-", dir=target.parent)
         temp_path = Path(temporary)
+        temp_info = None
         try:
+            temp_info = os.fstat(fd)
             with os.fdopen(fd, "wb") as stream:
+                fd = None
                 stream.write(source_bytes)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -481,8 +486,11 @@ def copy_then_verify(
                 raise MigrationError(f"destination verification failed: {target}")
             copied.append(MigrationItem(**{**item.__dict__, "action": "copied"}))
         finally:
-            if temp_path.exists():
-                temp_path.unlink()
+            try:
+                if fd is not None:
+                    os.close(fd)
+            finally:
+                integrity.discard_temporary_file(temp_path, temp_info)
     return MigrationReport(
         report.source_root, report.destination_root, False, tuple(copied), (),
         report.provenance, True, True,

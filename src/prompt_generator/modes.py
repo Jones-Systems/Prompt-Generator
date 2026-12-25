@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .contracts import ContractError, canonical_json_bytes, canonical_json_loads
+from .contracts import ContractError, _diagnostic_field_names, canonical_json_bytes, canonical_json_loads
 
 
 MODE_SCHEMA_VERSION = 1
@@ -106,11 +106,11 @@ def _strict_keys(
     name: str,
 ) -> None:
     missing = sorted(required - set(value))
-    unknown = sorted(set(value) - allowed)
+    unknown = set(value) - allowed
     if missing:
         raise ModeValidationError(f"{name} is missing required field(s): {', '.join(missing)}")
     if unknown:
-        raise ModeValidationError(f"{name} has unknown field(s): {', '.join(unknown)}")
+        raise ModeValidationError(f"{name} has unknown field(s): {_diagnostic_field_names(unknown)}")
 
 
 def _text(value: Any, name: str) -> str:
@@ -537,8 +537,8 @@ def validate_mode(value: Any, mode: str | None = None, *, previous_workspace_han
 
     document = _require_mapping(value, "mode document")
     selected = mode if mode is not None else document.get("mode")
-    if selected not in SUPPORTED_MODES:
-        raise UnsupportedModeError(f"unsupported mode: {selected!r}")
+    if not isinstance(selected, str) or selected not in SUPPORTED_MODES:
+        raise UnsupportedModeError("unsupported mode")
     if document.get("mode") != selected:
         raise ModeValidationError("selected mode does not match document mode")
     if selected == LEVEL_1:
