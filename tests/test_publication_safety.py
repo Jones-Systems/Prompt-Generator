@@ -17,8 +17,8 @@ WRITE_PERMISSION_RE = re.compile(r"""(?m):\s*["']?write(-all)?["']?\s*([,}#]|$)"
 ACTION_RE = re.compile(r"""
     (?: ^[ \t]*(?:-[ \t]+)? | [{,][ \t]* )
     (?P<key>uses|"uses"|'uses')[ \t]*:[ \t]*
-    (?P<reference>"[^"\n]*"|'[^'\n]*'|[^\s,\]}#]+)?
-    | "(?:\\.|[^"\\\n])*" | '(?:''|[^'\n])*' | \#[^\n]*
+    (?P<reference>"[^"\n]*"|'[^'\n]*'|[^\s,\]}]+)?
+    | "(?:\\.|[^"\\\n])*" | '(?:''|[^'\n])*' | (?<!\S)\#[^\n]*
     """, re.MULTILINE | re.VERBOSE)
 ACTION_PIN_RE = re.compile(r"\./\S+|[^@\s]+@[0-9a-f]{40}|docker://[^@\s]+@sha256:[0-9a-f]{64}")
 
@@ -142,6 +142,25 @@ class PublicationSafetyTests(unittest.TestCase):
             self.assertIn(str(path), str(caught.exception))
             self.assertNotIn("synthetic-redaction-canary", str(caught.exception))
             self.assertIn("prohibited publication marker", str(caught.exception))
+
+    def test_workflow_hash_inside_a_flow_label_does_not_hide_an_action(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "workflow.yml"
+            header = "permissions:\n  contents: read\njobs:\n  test:\n    steps:\n"
+            for entry in (
+                "{name: PR#1, uses: actions/checkout@main}",
+                '{name: PR#12, "uses": actions/checkout@main}',
+            ):
+                with self.subTest(entry=entry):
+                    path.write_text(f"{header}      - {entry}\n", encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, "unpinned action"):
+                        _scan_workflow(path)
+            path.write_text(
+                f'{header}      - {{name: "PR #12", uses: actions/checkout@{"a" * 40}}}'
+                " # , uses: actions/checkout@main\n",
+                encoding="utf-8",
+            )
+            _scan_workflow(path)
 
     def test_workflow_scan_refuses_links(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
