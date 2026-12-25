@@ -96,6 +96,7 @@ class ReviewEvidence:
             raise ReviewError("evidence_id must be non-empty text when supplied")
         if not isinstance(self.notes, (list, tuple)) or any(not isinstance(note, str) or not note.strip() for note in self.notes):
             raise ReviewError("notes must be an array of non-empty text")
+        object.__setattr__(self, "notes", tuple(self.notes))
 
     @property
     def key(self) -> tuple[str, int, str]:
@@ -193,6 +194,10 @@ class ReviewLedger:
         unknown = set(data) - allowed
         if unknown:
             raise ReviewError(f"review evidence has unknown field(s): {sorted(unknown)}")
+        for name in ("payload", "source"):
+            supplied = data.get(f"{name}_digest")
+            if supplied is not None and data.get(name) is not None and digest(data[name]) != supplied:
+                raise ReviewError(f"{name}_digest does not match {name}")
         notes = data.get("notes", [])
         if not isinstance(notes, (list, tuple)):
             raise ReviewError("notes must be an array")
@@ -203,10 +208,19 @@ class ReviewLedger:
         )
 
     def record(self, entry: ReviewEvidence | Mapping[str, Any] | None = None, **fields: Any) -> ReviewEvidence:
-        if "payload" in fields and "payload_digest" not in fields:
-            fields["payload_digest"] = digest(fields.pop("payload"))
-        if "source" in fields and "source_digest" not in fields:
-            fields["source_digest"] = digest(fields.pop("source"))
+        original = entry.to_dict() if isinstance(entry, ReviewEvidence) else entry or {}
+        serialized = "kind" in original or "schema_version" in original
+        for name in ("payload", "source"):
+            field = f"{name}_digest"
+            if name in fields:
+                content = fields.pop(name)
+                if field not in fields:
+                    fields[field] = digest(content)
+                elif content is not None and digest(content) != fields[field]:
+                    raise ReviewError(f"{field} does not match {name}")
+            proposed = fields.get(field)
+            if proposed is not None and (serialized or field in original) and proposed != original.get(field):
+                raise ReviewError(f"{field} does not match recorded evidence")
         if entry is None:
             item = self._coerce(fields)
         else:
@@ -250,6 +264,13 @@ class ReviewLedger:
             if source_digest is not None and source_digest != item.source_digest:
                 continue
             return ReviewStatus(True, "exact source revision and payload are reviewed", item)
+        for item in candidates:
+            if (
+                item.source_revision == source_revision
+                and item.payload_digest == payload_digest
+                and (source_digest is None or item.source_digest == source_digest)
+            ):
+                return ReviewStatus(False, f"exact source revision and payload review outcome is {item.outcome}", item)
         return ReviewStatus(False, "review evidence was invalidated by source or payload change", candidates[0])
 
     def is_valid(self, *args: Any, **kwargs: Any) -> bool:

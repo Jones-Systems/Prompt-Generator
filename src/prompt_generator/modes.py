@@ -52,10 +52,8 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _TEXT_RE = re.compile(r"\S")
-_EFFECTS = frozenset(
-    {"known-no-effect", "desired-effect-observed", "not_applied", "applied"}
-)
-_CLOSED_EFFECTS = frozenset({"partial", "unknown", "unknown-effect"})
+_EFFECTS = ("known-no-effect", "desired-effect-observed", "not_applied", "applied")
+_CLOSED_EFFECTS = ("partial", "unknown", "unknown-effect")
 
 
 class ModeError(ContractError):
@@ -118,6 +116,10 @@ def _text(value: Any, name: str) -> str:
         raise ModeValidationError(f"{name} must be non-empty text")
     if "\x00" in value or "\r" in value:
         raise ModeValidationError(f"{name} contains an unsafe control character")
+    try:
+        value.encode("utf-8", "strict")
+    except UnicodeEncodeError as exc:
+        raise ModeValidationError(f"{name} must be valid UTF-8 text") from exc
     return value
 
 
@@ -161,9 +163,15 @@ def _repository_id(value: Any, *, field: str = "repository.repository_id") -> st
 
 def _branch(value: Any, *, field: str = "repository.branch") -> str:
     result = _text(value, field)
-    if _BRANCH_RE.fullmatch(result) is None or ".." in result or result.endswith("/"):
+    if (
+        _BRANCH_RE.fullmatch(result) is None
+        or result == "HEAD"
+        or ".." in result
+        or result.endswith(".")
+        or any(not part or part.startswith(".") or part.endswith(".lock") for part in result.split("/"))
+    ):
         raise ModeBindingError(f"{field} is not a safe branch name")
-    if result in {"main", "master"}:
+    if result.removeprefix("refs/heads/") in {"main", "master"}:
         raise ModeBindingError(f"{field} must be a non-main task branch")
     return result
 
@@ -195,7 +203,7 @@ def _validate_repository(
     _branch(repository["branch"], field=f"{name}.branch")
     _head(repository["head"], field=f"{name}.head")
     _text(repository["base"], f"{name}.base")
-    if "initial_head" in required:
+    if "initial_head" in repository:
         _head(repository["initial_head"], field=f"{name}.initial_head")
     if require_nondispatchable:
         if repository.get("nondispatchable") is not True:
@@ -223,6 +231,8 @@ def _validate_activation(value: Any, mode: str, *, fallback: bool = False) -> di
         _text(activation["reason"], "activation.reason")
     elif "explicit_fallback" in activation:
         raise ModeActivationError("primary modes cannot carry explicit_fallback")
+    elif "reason" in activation:
+        _text(activation["reason"], "activation.reason")
     return dict(activation)
 
 
@@ -238,10 +248,12 @@ def _validate_recovery(value: Any, *, name: str = "recovery") -> dict[str, Any]:
     effect = recovery.get("effect", recovery.get("status"))
     if effect is None:
         raise ModeValidationError(f"{name} must record an effect classification")
+    if not isinstance(effect, str):
+        raise ModeResumeError("unsupported recovery effect classification")
     if effect in _CLOSED_EFFECTS:
         raise ModeResumeError("unknown or partial effect must remain closed until reconciled")
     if effect not in _EFFECTS:
-        raise ModeResumeError(f"unsupported recovery effect classification: {effect!r}")
+        raise ModeResumeError("unsupported recovery effect classification")
     if "effect" in recovery and "status" in recovery and recovery["effect"] != recovery["status"]:
         raise ModeResumeError("recovery effect and status disagree")
     return dict(recovery)
@@ -344,9 +356,9 @@ def _validate_resume(value: Any, current_handle: str, *, project_request_digest:
     else:
         if resume["fresh"] is not True:
             raise ModeResumeError("resume requires a fresh current workspace handle")
-        previous_digest = resume["previous_workspace_handle_sha256"]
-        if previous_digest == hashlib.sha256(current_handle.encode("utf-8")).hexdigest():
-            raise ModeResumeError("resume reuses the current workspace handle")
+    previous_digest = resume["previous_workspace_handle_sha256"]
+    if previous_digest == hashlib.sha256(current_handle.encode("utf-8")).hexdigest():
+        raise ModeResumeError("resume reuses the current workspace handle")
     return dict(resume)
 
 
@@ -390,13 +402,13 @@ def validate_project_request_v2(value: Any) -> dict[str, Any]:
     _branch(request["branch"], field="project_request.branch")
     _head(request["initial_head"], field="project_request.initial_head")
     _text(request["base"], "project_request.base")
-    if request["delivery"] not in {"local-only", "draft-pr"}:
+    if request["delivery"] not in ("local-only", "draft-pr"):
         raise ModeBindingError("project_request.delivery is invalid")
-    if request["publication_transport"] not in {
+    if request["publication_transport"] not in (
         "none",
         "external-credential-broker",
         "direct-github-token",
-    }:
+    ):
         raise ModeBindingError("project_request.publication_transport is invalid")
     if request["delivery"] == "local-only" and request["publication_transport"] != "none":
         raise ModeBindingError("local-only ProjectRequestV2 must use publication_transport=none")
@@ -570,14 +582,21 @@ def _payload_from_template(text: str) -> bytes:
         raise ModeValidationError("template must keep the @Web search composer line outside its payload")
     marker = "<!-- mode-payload:begin -->\n```json\n"
     ending = "\n```\n<!-- mode-payload:end -->\n"
-    if text.count(marker) != 1 or text.count(ending) != 1:
+    opening = f"{WEB_SEARCH_COMPOSER}\n\n{marker}"
+    start, end = len(opening), len(text) - len(ending)
+    # Adjacent endings share a newline, so count them without it.
+    if (
+        text.count(marker) != 1
+        or text.count(ending.lstrip()) != 1
+        or not text.startswith(opening)
+        or not text.endswith(ending)
+        or start >= end
+    ):
         raise ModeValidationError("template must contain one bounded JSON payload")
-    start = text.index(marker) + len(marker)
-    end = text.index(ending, start)
-    raw = text[start:end].encode("utf-8") + b"\n"
-    document = canonical_json_loads(raw)
-    validate_mode(document)
-    return raw
+    try:
+        return text[start:end].encode("utf-8") + b"\n"
+    except UnicodeEncodeError as exc:
+        raise ModeValidationError("template payload must be valid UTF-8 text") from exc
 
 
 def render_mode_template(value: Mapping[str, Any], *, ephemeral: bool = False) -> str:
@@ -630,13 +649,15 @@ def template_path(mode: str, *, root: Path | None = None) -> Path:
 
 
 def load_mode_template(mode: str, *, root: Path | None = None) -> dict[str, Any]:
+    if mode not in SUPPORTED_MODES:
+        raise UnsupportedModeError(f"unsupported mode: {mode!r}")
     try:
         if root is not None:
             text = template_path(mode, root=root).read_text(encoding="utf-8")
         else:
             resource = resources.files("prompt_generator").joinpath("templates", f"{mode}.md")
             text = resource.read_text(encoding="utf-8")
-    except (OSError, ModuleNotFoundError, FileNotFoundError) as exc:
+    except (OSError, ModuleNotFoundError, FileNotFoundError, UnicodeDecodeError) as exc:
         raise ModeValidationError(f"mode template is unavailable: {mode}") from exc
     document = parse_mode_template(text)
     if document["mode"] != mode:
