@@ -8,13 +8,14 @@ the same strict subset needed at the public boundary.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 from importlib import resources
 import json
 import math
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 
 SCHEMA_VERSION = 1
@@ -125,7 +126,10 @@ def parse_json_bytes(data: bytes | bytearray | str, *, canonical: bool = False) 
     """Parse JSON with duplicate-key, BOM, number, and UTF-8 rejection."""
 
     if isinstance(data, str):
-        raw = data.encode("utf-8", "strict")
+        try:
+            raw = data.encode("utf-8", "strict")
+        except UnicodeEncodeError as exc:
+            raise CanonicalJSONError("JSON text must be encodable as UTF-8") from exc
     elif isinstance(data, (bytes, bytearray)):
         raw = bytes(data)
     else:
@@ -170,15 +174,21 @@ def require_schema_version(document: Mapping[str, Any], expected: int = SCHEMA_V
 
 
 def _type_matches(value: Any, expected: str) -> bool:
-    return {
-        "object": isinstance(value, Mapping),
-        "array": isinstance(value, list),
-        "string": isinstance(value, str),
-        "integer": isinstance(value, int) and not isinstance(value, bool),
-        "boolean": isinstance(value, bool),
-        "null": value is None,
-        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
-    }.get(expected, False)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "object":
+        return isinstance(value, Mapping)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return False
 
 
 def _validate_schema(value: Any, schema: Mapping[str, Any], path: str = "$") -> None:
@@ -220,7 +230,8 @@ def _validate_schema(value: Any, schema: Mapping[str, Any], path: str = "$") -> 
         for required in schema.get("required", []):
             if required not in value:
                 raise SchemaValidationError(f"{path}: missing required field {required!r}")
-        if schema.get("additionalProperties") is False:
+        additional = schema.get("additionalProperties")
+        if additional is False:
             unknown = set(value) - set(properties)
             if unknown:
                 raise SchemaValidationError(
@@ -229,6 +240,8 @@ def _validate_schema(value: Any, schema: Mapping[str, Any], path: str = "$") -> 
         for key, child in value.items():
             if key in properties:
                 _validate_schema(child, properties[key], f"{path}.{key}")
+            elif isinstance(additional, Mapping):
+                _validate_schema(child, additional, f"{path}[{key!r}]")
     if "oneOf" in schema:
         matches = 0
         for candidate in schema["oneOf"]:

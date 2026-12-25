@@ -90,12 +90,14 @@ class CoordinationGate:
     coordinator: str
     participants: tuple[str, ...]
     gates: tuple[GateResult, ...]
-    required_participants: tuple[str, ...] = ()
+    required_participants: tuple[str, ...] | None = None
     fictional_coordinator: bool = False
 
     def __post_init__(self) -> None:
         _text(self.coordinator, name="coordinator", allow_empty=True)
         _text_sequence(self.participants, name="participants")
+        if self.required_participants is None:
+            object.__setattr__(self, "required_participants", tuple(self.participants))
         _text_sequence(self.required_participants, name="required_participants")
         if not isinstance(self.gates, (list, tuple)):
             raise CoordinationError("gates must be an array")
@@ -159,8 +161,12 @@ def validate_coordination(value: CoordinationGate | Mapping[str, Any]) -> Coordi
         elif item.status == "fail":
             failures.append(f"failed required gate: {participant}")
     for item in gate.gates:
-        if item.status == "unavailable" and item.gate_id not in gate.required_participants:
+        if item.gate_id in gate.required_participants:
+            continue
+        if item.status == "unavailable":
             failures.append(f"unavailable gate: {item.gate_id}")
+        elif item.status == "fail":
+            failures.append(f"failed gate: {item.gate_id}")
     if failures:
         return CoordinationDecision(False, "coordination is not ready", tuple(dict.fromkeys(failures)))
     return CoordinationDecision(True, "coordination gates are satisfied")
@@ -169,7 +175,7 @@ def validate_coordination(value: CoordinationGate | Mapping[str, Any]) -> Coordi
 def require_coordination(value: CoordinationGate | Mapping[str, Any]) -> CoordinationDecision:
     decision = validate_coordination(value)
     if not decision:
-        if any("unavailable" in failure or "silent" in failure for failure in decision.failures):
+        if any(failure.startswith(("unavailable ", "silent ")) for failure in decision.failures):
             raise CoordinationUnavailableError("; ".join(decision.failures))
         raise CoordinationError("; ".join(decision.failures))
     return decision
@@ -310,12 +316,12 @@ def validate_sibling_or_stack(
 ) -> CoordinationDecision:
     """Choose sibling by default and require a valid stack for dependency."""
 
+    overlap = bool(set(changed_paths or ()) & set(sibling_paths or ()))
     mode = value.get("mode")
     if mode is None:
-        overlap = bool(set(changed_paths or ()) & set(sibling_paths or ()))
         mode = "stack" if overlap or value.get("depends_on") else "sibling"
     if mode == "sibling":
-        if value.get("depends_on") or value.get("overlap"):
+        if overlap or value.get("depends_on") or value.get("overlap"):
             return CoordinationDecision(False, "dependent or overlapping work must be stacked", ("sibling contract is not independent",), "sibling")
         return CoordinationDecision(True, "independent work may proceed as sibling", (), "sibling")
     if mode != "stack":

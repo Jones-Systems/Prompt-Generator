@@ -1,13 +1,20 @@
+from pathlib import Path
 import unittest
 
+from prompt_generator.contracts import parse_json_bytes
 from prompt_generator.coordination import (
     CoordinationError,
+    CoordinationGate,
     CoordinationUnavailableError,
+    GateResult,
     require_coordination,
     validate_coordination,
     validate_sibling_or_stack,
     validate_stack,
 )
+
+
+ROOT = Path(__file__).parents[1]
 
 
 class CoordinationTests(unittest.TestCase):
@@ -53,6 +60,48 @@ class CoordinationTests(unittest.TestCase):
         layers[1]["parent_invalidated"] = "false"
         with self.assertRaises(CoordinationError):
             validate_stack(layers)
+
+    def test_failed_gate_blocks_when_not_required(self):
+        gate = {"coordinator": "real", "participants": ["real"], "gates": {"real": "pass", "extra": "pass"}}
+        self.assertTrue(validate_coordination(gate))
+        gate["gates"]["extra"] = "fail"
+        decision = validate_coordination(gate)
+        self.assertFalse(decision)
+        self.assertEqual(decision.failures, ("failed gate: extra",))
+
+    def test_required_participants_default_matches_mapping_input(self):
+        gates = (GateResult("real", "pass"),)
+        value = {"coordinator": "real", "participants": ["real", "review"], "gates": {"real": "pass"}}
+        direct = validate_coordination(CoordinationGate("real", ("real", "review"), gates))
+        self.assertEqual(direct.failures, ("silent required gate: review",))
+        self.assertEqual(direct, validate_coordination(value))
+        self.assertTrue(validate_coordination(CoordinationGate("real", ("real", "review"), gates, ())))
+        self.assertTrue(validate_coordination({**value, "required_participants": []}))
+
+    def test_gate_name_does_not_select_the_error_class(self):
+        for gate_id in ("unavailable-check", "silent-check"):
+            with self.subTest(gate_id=gate_id):
+                gate = {"coordinator": "real", "participants": ["real"], "required_participants": [gate_id], "gates": {gate_id: "fail"}}
+                with self.assertRaises(CoordinationError) as caught:
+                    require_coordination(gate)
+                self.assertNotIsInstance(caught.exception, CoordinationUnavailableError)
+                gate["gates"][gate_id] = "silent"
+                with self.assertRaises(CoordinationUnavailableError):
+                    require_coordination(gate)
+
+    def test_explicit_sibling_with_overlapping_paths_is_refused(self):
+        decision = validate_sibling_or_stack({"mode": "sibling"}, changed_paths=["src/a.py", "src/b.py"], sibling_paths=["src/b.py"])
+        self.assertFalse(decision)
+        self.assertEqual(decision.reason, "dependent or overlapping work must be stacked")
+        self.assertTrue(validate_sibling_or_stack({"mode": "sibling"}, changed_paths=["src/a.py"], sibling_paths=["src/b.py"]))
+
+    def test_coordination_examples_satisfy_their_branch_contract(self):
+        for name in ("sibling", "stack"):
+            with self.subTest(name=name):
+                example = parse_json_bytes((ROOT / "examples" / "coordination" / f"{name}.json").read_bytes())
+                decision = validate_sibling_or_stack(example)
+                self.assertTrue(decision, decision.failures)
+                self.assertEqual(decision.mode, name)
 
 
 if __name__ == "__main__":

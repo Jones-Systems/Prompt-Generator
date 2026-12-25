@@ -108,6 +108,8 @@ class Carrier:
     def __post_init__(self) -> None:
         if not isinstance(self.carrier_id, str) or not self.carrier_id.strip():
             raise NonDispatchableCarrierError("carrier_id must be non-empty text")
+        if self.carrier_id != self.carrier_id.strip():
+            raise NonDispatchableCarrierError("carrier_id must not have leading or trailing whitespace")
         if not isinstance(self.dispatchable, bool):
             raise NonDispatchableCarrierError("dispatchable must be boolean")
         if not isinstance(self.kind, str) or not self.kind.strip():
@@ -195,6 +197,7 @@ class DispatchRequest:
             if not isinstance(item, str):
                 raise DispatchError("lineage entries must be text")
             validate_prompt_id(item)
+        object.__setattr__(self, "lineage", tuple(self.lineage))
 
     @property
     def key(self) -> tuple[str, int, str]:
@@ -250,6 +253,8 @@ class DispatchRequest:
             if payload is None:
                 raise DispatchError("payload_digest or payload is required")
             payload_digest_value = payload_digest(payload)
+        elif payload is not None and payload_digest(payload) != payload_digest_value:
+            raise DispatchCollisionError("payload_digest does not match payload")
         request = cls(
             prompt_id,
             revision,
@@ -301,7 +306,7 @@ class DispatchRecord:
         _strict_optional_text(self.source_revision, name="source_revision")
         if not isinstance(self.status, str) or not self.status.strip():
             raise DispatchError("status must be non-empty text")
-        _strict_lineage(self.lineage)
+        object.__setattr__(self, "lineage", _strict_lineage(self.lineage))
         for item in self.lineage:
             validate_prompt_id(item)
 
@@ -500,7 +505,11 @@ class DispatchLedger:
         for record in self.records:
             if record.carrier_id != req.carrier.carrier_id:
                 continue
-            if record.prompt_id in related or any(item in related for item in record.lineage):
+            if (
+                record.prompt_id in related
+                or (record.prompt_id != req.prompt_id and req.prompt_id in record.lineage)
+                or any(item in related for item in record.lineage)
+            ):
                 return DispatchDecision(False, "lineage already recorded for carrier", req, record)
         return DispatchDecision(True, "not previously recorded", req)
 
