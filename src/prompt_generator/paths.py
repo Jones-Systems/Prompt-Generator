@@ -138,6 +138,14 @@ def rooted_path(
     return candidate
 
 
+def assert_directory_ancestors(path: Path) -> None:
+    """Recheck the existing ancestors of an already bound path."""
+
+    for parent in reversed(path.parents):
+        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+            raise PathSafetyError(f"path ancestor is not a real directory: {parent}")
+
+
 def assert_regular_output(path: str | os.PathLike[str], *, allow_existing: bool = False) -> Path:
     """Check a file target before writing it.
 

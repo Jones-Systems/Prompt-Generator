@@ -148,13 +148,83 @@ class CLIE2ETests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), b"sample")
             self.assertFalse((root / "missing").exists())
 
-    def test_dash_plan_is_refused_before_binding_paths(self) -> None:
-        for action in ("--dry-run", "--apply"):
-            with self.subTest(action=action), mock.patch("prompt_generator.cli._bind_path") as bind:
-                status, output, error = self.invoke("import", "sample.txt", "destination.txt", "--plan", "-", action)
-                self.assertEqual((status, output), (2, ""))
-                self.assertIn("--plan requires a local path", error)
-                bind.assert_not_called()
+    def test_dash_plan_output_is_refused_before_binding_paths(self) -> None:
+        with mock.patch("prompt_generator.cli._bind_path") as bind:
+            status, output, error = self.invoke("import", "sample.txt", "destination.txt", "--plan", "-", "--dry-run")
+        self.assertEqual((status, output), (2, ""))
+        self.assertIn("--plan output requires a local path", error)
+        bind.assert_not_called()
+
+    def test_apply_reads_a_saved_plan_from_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "source.txt"
+            source.write_bytes(b"sample")
+            destination = root / "destination.txt"
+            args = ("import", str(source), str(destination))
+            status, output, error = self.invoke(*args, "--dry-run")
+            self.assertEqual(status, 0, error)
+            plan = canonical_json_loads(output)["plan"]
+            stdin = mock.Mock(buffer=io.BytesIO(canonical_json_bytes(plan)))
+            with mock.patch("sys.stdin", stdin):
+                status, _, error = self.invoke(*args, "--apply", "--plan", "-")
+            self.assertEqual(status, 0, error)
+            self.assertEqual(destination.read_bytes(), b"sample")
+
+    def test_stdin_is_read_before_binding_outputs(self) -> None:
+        import stat
+        from types import SimpleNamespace
+
+        for command in ("import", "dispatch", "generate"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                parent = root / "output"
+                target = parent / "nested" / "result"
+                target.parent.mkdir(parents=True)
+                if command == "import":
+                    source = root / "source.txt"
+                    source.write_bytes(b"sample")
+                    args = ("import", str(source), str(root / "destination"), "--plan", str(target), "--provenance", "-")
+                    content = canonical_json_bytes({"source": "synthetic", "source_revision": "synthetic"})
+                elif command == "dispatch":
+                    args = ("dispatch", "record", str(target), "-")
+                    content = canonical_json_bytes({
+                        "schema_version": 1,
+                        "kind": "dispatch-request",
+                        "prompt_id": f"{PROJECT}:A1",
+                        "revision": 1,
+                        "carrier": {"carrier_id": "synthetic", "dispatchable": False, "kind": "markdown"},
+                        "payload_digest": "sha256:" + "a" * 64,
+                    })
+                else:
+                    args = ("generate", "-", str(target))
+                    content = PromptCatalog([prompt()]).to_bytes()
+                stdin = mock.Mock()
+                stdin.buffer.read.return_value = content
+                real_lstat = Path.lstat
+
+                def observed_lstat(path):
+                    if path == parent and stdin.buffer.read.called:
+                        return SimpleNamespace(st_mode=stat.S_IFLNK)
+                    return real_lstat(path)
+
+                with mock.patch("sys.stdin", stdin), mock.patch.object(Path, "lstat", observed_lstat):
+                    status, _, error = self.invoke(*args)
+                stdin.buffer.read.assert_called_once_with()
+                self.assertEqual(status, 2)
+                self.assertIn("symlink", error)
+                self.assertEqual(list(target.parent.iterdir()), [])
+
+    def test_plan_cannot_be_an_ancestor_of_an_empty_destination_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "empty"
+            source.mkdir()
+            plan = root / "planned"
+            status, _, error = self.invoke("import", str(source), str(plan / "target"), "--dry-run", "--plan", str(plan))
+            self.assertEqual(status, 2)
+            self.assertIn("destination", error)
+            self.assertFalse(plan.exists())
 
     def test_dispatch_uses_one_ledger_spelling_for_reads_and_writes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -394,6 +464,9 @@ class CLIE2ETests(unittest.TestCase):
                     self.assertNotIn(handle, error)
 
     def test_plan_rewrite_refuses_access_control_metadata(self) -> None:
+        import fcntl
+        import os
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             source = root / "source.txt"
@@ -405,10 +478,17 @@ class CLIE2ETests(unittest.TestCase):
                 (plan, "system.nfs4_dacl"), (root, "system.posix_acl_default"),
             ):
                 with self.subTest(attribute=attribute):
-                    def list_attributes(path, *, follow_symlinks):
-                        return [attribute] if path == location else []
+                    def list_attributes(candidate, *, follow_symlinks=True):
+                        if isinstance(candidate, int):
+                            flock.assert_called_once()
+                            self.assertTrue(os.path.samestat(os.fstat(candidate), plan.lstat()))
+                            candidate = plan
+                        return [attribute] if candidate == location else []
 
-                    with mock.patch("prompt_generator.cli.os.listxattr", side_effect=list_attributes, create=True):
+                    with (
+                        mock.patch.object(fcntl, "flock", wraps=fcntl.flock) as flock,
+                        mock.patch("prompt_generator.cli.os.listxattr", side_effect=list_attributes, create=True),
+                    ):
                         status, output, error = self.invoke("import", str(source), str(root / "destination"), "--plan", str(plan))
                     self.assertEqual((status, output), (2, ""))
                     self.assertIn("access control", error)
@@ -459,7 +539,7 @@ class CLIE2ETests(unittest.TestCase):
                     self.assertEqual(status, 0, error)
                     self.assertEqual(plan.stat().st_mode & 0o777, 0o640)
 
-            def unrelated_attributes(path, *, follow_symlinks):
+            def unrelated_attributes(path, *, follow_symlinks=True):
                 attributes = ["user.acl_note"]
                 if path == root:
                     attributes.append("system.posix_acl_access")

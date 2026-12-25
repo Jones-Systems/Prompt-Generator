@@ -18,6 +18,7 @@ import tempfile
 from typing import Any, Iterable, Mapping
 
 from .contracts import canonical_json_bytes, parse_json_bytes
+from .integrity import discard_temporary_file
 
 
 class MigrationError(ValueError):
@@ -479,6 +480,7 @@ def copy_then_verify(
             continue
         fd, temporary = tempfile.mkstemp(prefix=".migration-", dir=target.parent)
         temp_path = Path(temporary)
+        temp_info = os.fstat(fd)
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(source_bytes)
@@ -496,8 +498,7 @@ def copy_then_verify(
                 raise MigrationError(f"destination verification failed: {target}")
             copied.append(MigrationItem(**{**item.__dict__, "action": "copied"}))
         finally:
-            if temp_path.exists():
-                temp_path.unlink()
+            discard_temporary_file(temp_path, temp_info)
     return MigrationReport(
         report.source_root, report.destination_root, False, tuple(copied), (),
         report.provenance, True, True,

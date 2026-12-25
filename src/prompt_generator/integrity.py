@@ -13,13 +13,12 @@ import errno
 import hashlib
 import os
 from pathlib import Path
-import shutil
 import stat
 import sys
 import tempfile
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
-from .paths import PathSafetyError, assert_regular_output
+from .paths import PathSafetyError, assert_directory_ancestors, assert_regular_output
 
 
 class IntegrityError(ValueError):
@@ -159,40 +158,10 @@ def _rename_noreplace(source: Path, target: Path) -> bool:
     raise OSError(error, os.strerror(error), target)
 
 
-def _copy_to_exclusive_output(temporary: Path, target: Path) -> None:
-    """Copy from private staging into a file claimed with O_EXCL."""
+def publish_new_file(temporary: Path, target: Path) -> bool:
+    """Publish without replacement, or report that neither method works."""
 
-    mode = stat.S_IMODE(temporary.lstat().st_mode)
-    with tempfile.TemporaryDirectory(prefix=".prompt-stage-", dir=target.parent) as directory:
-        staging = Path(directory)
-        if staging.stat().st_mode & 0o077:
-            raise IntegrityError("cannot keep the publication staging directory private")
-        source = temporary.rename(staging / "output")
-        source.chmod(0o600)
-        with source.open("rb") as stream:
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-            fd = os.open(target, flags, 0o600)
-            original = os.fstat(fd)
-            try:
-                with os.fdopen(fd, "wb") as output:
-                    if original.st_mode & 0o077:
-                        raise IntegrityError("cannot keep an incomplete output private")
-                    shutil.copyfileobj(stream, output)
-                    output.flush()
-                    os.fchmod(output.fileno(), mode)
-                    os.fsync(output.fileno())
-            except BaseException:
-                try:
-                    if os.path.samestat(original, target.lstat()):
-                        target.unlink()
-                except FileNotFoundError:
-                    pass
-                raise
-
-
-def publish_new_file(temporary: Path, target: Path) -> None:
-    """Publish a prepared file without replacing an existing directory entry."""
-
+    assert_directory_ancestors(target)
     try:
         os.link(temporary, target)
     except (AttributeError, NotImplementedError):
@@ -202,9 +171,17 @@ def publish_new_file(temporary: Path, target: Path) -> None:
             raise
     else:
         temporary.unlink()
-        return
-    if not _rename_noreplace(temporary, target):
-        _copy_to_exclusive_output(temporary, target)
+        return True
+    assert_directory_ancestors(target)
+    return _rename_noreplace(temporary, target)
+
+
+def discard_temporary_file(path: Path, original: os.stat_result) -> None:
+    try:
+        if os.path.samestat(original, path.lstat()):
+            path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def verify_file_integrity(
@@ -257,24 +234,27 @@ def atomic_write_bytes(
     replace: bool = False,
     mode: int = 0o444,
     expected: bytes | None = None,
+    replacement_mode: Callable[[int, Path], int] | None = None,
 ) -> IntegrityRecord:
     """Write bytes using a same-directory temporary and atomic replacement.
 
     The target is checked before any write.  Existing symlink and hard-linked
     files are rejected even when replacement was requested. With expected
     bytes, serialize cooperating replacements and verify the preimage again
-    before publishing.
+    before publishing. A replacement mode policy can inspect the locked file.
     """
 
     if not isinstance(data, bytes):
         raise IntegrityError("atomic_write_bytes requires bytes")
     target = Path(path)
     parent = target.parent
+    assert_directory_ancestors(target)
     if not parent.exists() or not parent.is_dir() or parent.is_symlink():
         raise PathSafetyError(f"output parent is not a real directory: {parent}")
     assert_regular_output(target, allow_existing=replace)
     fd: int | None = None
     temporary: Path | None = None
+    temporary_info: os.stat_result | None = None
     current = None
     try:
         if replace and expected is not None:
@@ -294,8 +274,12 @@ def atomic_write_bytes(
                 or current.read(len(expected) + 1) != expected
             ):
                 raise IntegrityError(f"output changed before publication: {target}")
+        if current is not None and replacement_mode is not None:
+            mode = replacement_mode(current.fileno(), parent)
+        assert_directory_ancestors(target)
         fd, temporary_name = tempfile.mkstemp(prefix=".prompt-write-", dir=str(parent))
         temporary = Path(temporary_name)
+        temporary_info = os.fstat(fd)
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb", closefd=True) as stream:
             fd = None
@@ -306,20 +290,17 @@ def atomic_write_bytes(
             raise IntegrityError("temporary output target changed unexpectedly")
         if current is not None and _output_version(target.lstat()) != _output_version(original):
             raise IntegrityError(f"output changed before publication: {target}")
-        if replace:
+        if replace or not publish_new_file(temporary, target):
+            assert_directory_ancestors(target)
+            assert_regular_output(target, allow_existing=replace)
             os.replace(temporary, target)
-        else:
-            publish_new_file(temporary, target)
         temporary = None
         fsync_directory(parent)
     except BaseException:
         if fd is not None:
             os.close(fd)
-        if temporary is not None:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
+        if temporary is not None and temporary_info is not None:
+            discard_temporary_file(temporary, temporary_info)
         raise
     finally:
         if current is not None:

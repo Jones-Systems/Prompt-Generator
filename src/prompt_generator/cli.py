@@ -39,7 +39,7 @@ from .migration import (
     dry_run_import,
 )
 from .modes import validate_mode
-from .paths import assert_regular_output
+from .paths import assert_directory_ancestors, assert_regular_output
 from .reviews import ReviewLedger
 
 
@@ -85,6 +85,7 @@ def _dispatch_ledger_lock(target: Path):
     """Serialize one complete dispatch ledger load/check/write operation."""
 
     parent = target.parent
+    assert_directory_ancestors(target)
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.with_name(target.name + ".lock")
@@ -93,6 +94,7 @@ def _dispatch_ledger_lock(target: Path):
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
+        assert_directory_ancestors(target)
         fd = os.open(lock_path, flags, 0o600)
     except FileExistsError as exc:
         raise CLIError(f"dispatch ledger is busy: {target} (lock file: {lock_path})") from exc
@@ -135,9 +137,11 @@ def _write_bytes(target: Path, data: bytes, *, expected: bytes | None | object =
     if target.is_symlink():
         raise CLIError(f"output is a symlink: {target}")
     parent = target.parent
-    options["mode"] = _output_mode(target)
+    options["mode"] = 0o600
+    options["replacement_mode"] = _output_mode
     if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
         raise CLIError(f"output parent is not a real directory: {parent}")
+    assert_directory_ancestors(target)
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
     options["replace"] = target.exists()
@@ -158,19 +162,15 @@ def _digest(value: Any) -> str:
     return sha256_digest(canonical_json_bytes(value))
 
 
-def _output_mode(path: Path) -> int:
-    try:
-        metadata = path.lstat()
-    except FileNotFoundError:
-        return 0o600
-    mode = stat.S_IMODE(metadata.st_mode)
+def _output_mode(fd: int, parent: Path) -> int:
+    mode = stat.S_IMODE(os.fstat(fd).st_mode)
     list_attributes = getattr(os, "listxattr", None)
     if list_attributes is None:
         return mode
     access_attributes = {"system.posix_acl_access", "system.nfs4_acl", "system.nfs4_dacl"}
-    for candidate, protected in ((path, access_attributes), (path.parent, {"system.posix_acl_default"})):
+    for candidate, protected in ((fd, access_attributes), (parent, {"system.posix_acl_default"})):
         try:
-            attributes = list_attributes(candidate, follow_symlinks=False)
+            attributes = list_attributes(fd) if candidate == fd else list_attributes(parent, follow_symlinks=False)
         except OSError as exc:
             if exc.errno in {errno.ENOTSUP, errno.EOPNOTSUPP}:
                 continue
@@ -489,8 +489,8 @@ def _run_validate(args: argparse.Namespace) -> int:
 
 
 def _run_generate(args: argparse.Namespace) -> int:
-    root = _bind_path(_resolve_option(args.output, args.root_option, name="output"))
     catalog = _load_catalog(args.catalog)
+    root = _bind_path(_resolve_option(args.output, args.root_option, name="output"))
     result = GenerationStore(root).publish(catalog)
     _emit({
         "generation_id": result.generation_id,
@@ -590,8 +590,8 @@ def _run_dispatch(args: argparse.Namespace, *, record: bool) -> int:
     ledger_path = _resolve_option(args.ledger, args.ledger_option, name="ledger")
     if ledger_path == "-":
         raise CLIError("dispatch ledger must be a local path")
-    target = assert_regular_output(_bind_path(ledger_path), allow_existing=True)
     request = _load_dispatch_request(args)
+    target = assert_regular_output(_bind_path(ledger_path), allow_existing=True)
     if not record:
         # A read-only check needs no lock.
         ledger, _ = _load_dispatch_ledger(target)
@@ -633,24 +633,25 @@ def _run_migration(args: argparse.Namespace) -> int:
         raise CLIError("--apply and --dry-run are mutually exclusive")
     if not args.apply and not args.dry_run:
         args.dry_run = True
-    if args.plan in ("", "-"):
-        raise CLIError("--plan requires a local path")
-    plan_path = _bind_path(args.plan) if args.plan is not None else None
+    if args.plan == "" or (args.dry_run and args.plan == "-"):
+        raise CLIError("--plan output requires a local path")
+    provenance = _load_provenance(args.provenance)
+    supplied = _read_bytes(args.plan) if args.apply and args.plan is not None else None
     source = _bind_path(args.source)
     destination = _bind_path(args.destination)
-    provenance = _load_provenance(args.provenance)
     plan = dry_run_import(source, destination, provenance=provenance)
     plan_bytes = plan.to_bytes()
     selected_plan = plan
     plan_digest = sha256_digest(plan_bytes)
-    if plan_path is not None and args.dry_run:
+    if args.dry_run and args.plan is not None:
+        plan_path = _bind_path(args.plan)
         source_path = Path(plan.source_root)
         if plan_path.is_relative_to(source_path):
             raise CLIError("migration plan must be outside the source")
         if plan_path.exists() and any(plan_path.samefile(item.source) for item in plan.items):
             raise CLIError("migration plan must not alias a source file")
         targets = (Path(item.target) for item in plan.items)
-        if plan_path == Path(plan.destination_root) or any(
+        if Path(plan.destination_root).is_relative_to(plan_path) or any(
             target.is_relative_to(plan_path) or plan_path.is_relative_to(target) for target in targets
         ):
             raise CLIError("migration plan must not take the path of a destination file")
@@ -659,8 +660,7 @@ def _run_migration(args: argparse.Namespace) -> int:
             raise CLIError("migration plan would replace a file that is not a migration plan")
         _write_bytes(plan_path, plan_bytes, expected=previous)
     if args.apply:
-        if plan_path is not None:
-            supplied = _read_bytes(plan_path)
+        if supplied is not None:
             if supplied != plan_bytes:
                 raise CLIError("migration plan changed; refusing apply")
             try:
