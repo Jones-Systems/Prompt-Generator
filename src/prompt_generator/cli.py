@@ -149,18 +149,19 @@ def _output_mode(path: Path) -> int:
 
 
 def _write_bytes(path: str, data: bytes, *, expected: bytes | None | object = _UNSET) -> None:
+    options: dict[str, Any] = {"mode": 0o644}
     if path == "-":
         raise CLIError("a local output path is required; refusing to write binary data to stdout")
     target = _reject_symlink_components(Path(path))
     if target.is_symlink():
         raise CLIError(f"output is a symlink: {path}")
-    output_mode = _output_mode(target)
+    options["mode"] = _output_mode(target)
     parent = target.parent
     if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
         raise CLIError(f"output parent is not a real directory: {parent}")
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
-    options = {"replace": target.exists(), "mode": 0o644}
+    options["replace"] = target.exists()
     if expected is not _UNSET:
         if target.is_symlink():
             raise CLIError(f"output is a symlink: {path}")
@@ -168,7 +169,6 @@ def _write_bytes(path: str, data: bytes, *, expected: bytes | None | object = _U
         if current != expected:
             raise CLIError(f"output changed during dispatch operation: {path}")
     try:
-        options["mode"] = output_mode
         atomic_write_bytes(target, data, **options)
     except OSError as exc:
         raise CLIError(f"cannot write output: {path}") from exc
