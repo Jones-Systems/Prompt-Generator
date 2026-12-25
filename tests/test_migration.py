@@ -16,6 +16,34 @@ from prompt_generator.migration import (
 
 
 class MigrationTests(unittest.TestCase):
+    def test_apply_cleans_up_when_temporary_identity_cannot_be_read(self):
+        import errno
+        import os
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "source.txt"
+            source.write_bytes(b"sample")
+            fd, name = tempfile.mkstemp(dir=root)
+            try:
+                with (
+                    mock.patch.object(tempfile, "mkstemp", return_value=(fd, name)),
+                    mock.patch.object(os, "fstat", side_effect=OSError(errno.EIO, "temporary stat failed")),
+                    self.assertRaises(OSError) as caught,
+                ):
+                    copy_then_verify(source, root / "output.txt")
+                self.assertEqual(caught.exception.errno, errno.EIO)
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+                self.assertEqual(list(root.iterdir()), [source])
+            finally:
+                try:
+                    os.close(fd)
+                except OSError as exc:
+                    if exc.errno != errno.EBADF:
+                        raise
+
     def test_macos_system_alias_paths_are_normalized(self):
         import sys
 

@@ -18,7 +18,7 @@ import sys
 import tempfile
 from typing import Any, Callable, Mapping
 
-from .paths import PathSafetyError, assert_directory_ancestors, assert_regular_output
+from .paths import PathSafetyError, _macos_root_alias, assert_directory_ancestors, assert_regular_output
 
 
 class IntegrityError(ValueError):
@@ -176,9 +176,10 @@ def publish_new_file(temporary: Path, target: Path) -> bool:
     return _rename_noreplace(temporary, target)
 
 
-def discard_temporary_file(path: Path, original: os.stat_result) -> None:
+def discard_temporary_file(path: Path, original: os.stat_result | None) -> None:
+    # An exclusively created name is known even if its initial fstat failed.
     try:
-        if os.path.samestat(original, path.lstat()):
+        if original is None or os.path.samestat(original, path.lstat()):
             path.unlink()
     except FileNotFoundError:
         pass
@@ -235,6 +236,7 @@ def atomic_write_bytes(
     mode: int = 0o444,
     expected: bytes | None = None,
     replacement_mode: Callable[[int, Path], int] | None = None,
+    _record_publication: Callable[[os.stat_result], None] | None = None,
 ) -> IntegrityRecord:
     """Write bytes using a same-directory temporary and atomic replacement.
 
@@ -246,7 +248,10 @@ def atomic_write_bytes(
 
     if not isinstance(data, bytes):
         raise IntegrityError("atomic_write_bytes requires bytes")
-    target = Path(path)
+    supplied = Path(path)
+    target = _macos_root_alias(supplied)
+    if target != supplied and ".." in supplied.parts:
+        raise PathSafetyError("symlink path component before parent traversal")
     parent = target.parent
     assert_directory_ancestors(target)
     if not parent.exists() or not parent.is_dir() or parent.is_symlink():
@@ -295,11 +300,13 @@ def atomic_write_bytes(
             assert_regular_output(target, allow_existing=replace)
             os.replace(temporary, target)
         temporary = None
+        if _record_publication is not None:
+            _record_publication(temporary_info)
         fsync_directory(parent)
     except BaseException:
         if fd is not None:
             os.close(fd)
-        if temporary is not None and temporary_info is not None:
+        if temporary is not None:
             discard_temporary_file(temporary, temporary_info)
         raise
     finally:

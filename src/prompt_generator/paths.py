@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import sys
 import unicodedata
 from typing import Iterable
 
@@ -136,6 +137,23 @@ def rooted_path(
     except ValueError as exc:
         raise PathSafetyError(f"path escapes root: {relative_path}") from exc
     return candidate
+
+
+def _macos_root_alias(path: Path) -> Path:
+    # macOS uses these root aliases for system paths, including TMPDIR.
+    if sys.platform != "darwin" or path.anchor != "/" or len(path.parts) < 2:
+        return path
+    name = path.parts[1]
+    if name not in {"etc", "tmp", "var"}:
+        return path
+    private = Path("/private") / name
+    try:
+        target = Path("/").joinpath(name).readlink()
+    except OSError:
+        return path
+    if target in {private, private.relative_to("/")}:
+        return private.joinpath(*path.parts[2:])
+    return path
 
 
 def assert_directory_ancestors(path: Path) -> None:
