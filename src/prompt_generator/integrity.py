@@ -132,6 +132,32 @@ def verify_file_integrity(
     return actual
 
 
+def fsync_directory(directory: Path) -> None:
+    """Flush a published entry when the directory can be opened for reading."""
+
+    try:
+        directory_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def release_lock_file(fd: int, path: Path) -> None:
+    """Close a held lock file and remove it unless another one replaced it."""
+
+    try:
+        held = os.path.samestat(os.fstat(fd), os.lstat(path))
+    except FileNotFoundError:
+        held = False
+    finally:
+        os.close(fd)
+    if held:
+        path.unlink(missing_ok=True)
+
+
 def atomic_write_bytes(
     path: str | os.PathLike[str],
     data: bytes,
@@ -167,12 +193,8 @@ def atomic_write_bytes(
             raise IntegrityError("temporary output target changed unexpectedly")
         os.replace(temporary, target)
         temporary = None
-        directory_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    except Exception:
+        fsync_directory(parent)
+    except BaseException:
         if fd is not None:
             os.close(fd)
         if temporary is not None:
