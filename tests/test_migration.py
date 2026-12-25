@@ -42,30 +42,6 @@ class MigrationTests(unittest.TestCase):
                     if exc.errno != errno.EBADF:
                         raise
 
-    def test_legacy_publication_rechecks_ancestors_before_linking(self):
-        import os
-        import stat
-        from types import SimpleNamespace
-
-        from prompt_generator.paths import PathSafetyError
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            parent = root / "destination"
-            parent.mkdir()
-            staged = parent / "temporary"
-            staged.write_bytes(b"sample")
-            real_lstat = Path.lstat
-
-            def observed(path):
-                return SimpleNamespace(st_mode=stat.S_IFLNK) if path == parent else real_lstat(path)
-
-            with mock.patch.object(Path, "lstat", observed), mock.patch.object(os, "link") as link:
-                with self.assertRaises(PathSafetyError):
-                    migration._publish_no_clobber(staged, parent / "output")
-            link.assert_not_called()
-            self.assertEqual(staged.read_bytes(), b"sample")
-
     def test_macos_system_alias_paths_are_normalized(self):
         import sys
 
@@ -146,6 +122,30 @@ class MigrationTests(unittest.TestCase):
             with self.assertRaises(UnsafeMigrationPathError):
                 dry_run_import(source, linked_destination / "payload.txt")
             self.assertFalse((outside / "payload.txt").exists())
+
+    def test_legacy_publication_rechecks_ancestors_before_linking(self):
+        import os
+        import stat
+        from types import SimpleNamespace
+
+        from prompt_generator.paths import PathSafetyError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            parent = root / "destination"
+            parent.mkdir()
+            staged = parent / "temporary"
+            staged.write_bytes(b"sample")
+            real_lstat = Path.lstat
+
+            def observed(path):
+                return SimpleNamespace(st_mode=stat.S_IFLNK) if path == parent else real_lstat(path)
+
+            with mock.patch.object(Path, "lstat", observed), mock.patch.object(os, "link") as link:
+                with self.assertRaises(PathSafetyError):
+                    migration._publish_no_clobber(staged, parent / "output")
+            link.assert_not_called()
+            self.assertEqual(staged.read_bytes(), b"sample")
 
     def test_apply_uses_exact_plan_without_recomputing(self):
         with tempfile.TemporaryDirectory() as root:
