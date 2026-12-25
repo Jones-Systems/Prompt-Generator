@@ -21,9 +21,9 @@ from .integrity import (
     IntegrityError,
     IntegrityRecord,
     atomic_write_bytes,
-    discard_temporary_file,
     payload_and_file_integrity,
     sha256_digest,
+    discard_temporary_file,
 )
 from .paths import (
     PathSafetyError,
@@ -341,12 +341,11 @@ class GenerationStore:
             self.root.mkdir(parents=True)
         self.root = assert_root_directory(self.root)
         self.generations = self.root / GENERATIONS_DIRNAME
-        if self.generations.exists() or self.generations.is_symlink():
-            if self.generations.is_symlink() or not self.generations.is_dir():
-                raise PathSafetyError(".generations must be a real directory")
-        else:
+        if not self.generations.exists() and not self.generations.is_symlink():
             assert_directory_ancestors(self.generations)
-            self.generations.mkdir(mode=0o755)
+            self.generations.mkdir(mode=0o755, exist_ok=True)
+        if self.generations.is_symlink() or not self.generations.is_dir():
+            raise PathSafetyError(".generations must be a real directory")
         self.current_path = self.root / CURRENT_FILENAME
         self.lock_path = self.root / LOCK_FILENAME
 

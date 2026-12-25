@@ -17,8 +17,8 @@ import sys
 import tempfile
 from typing import Any, Iterable, Mapping
 
+from . import integrity
 from .contracts import canonical_json_bytes, parse_json_bytes
-from .integrity import discard_temporary_file
 
 
 class MigrationError(ValueError):
@@ -498,7 +498,7 @@ def copy_then_verify(
                 raise MigrationError(f"destination verification failed: {target}")
             copied.append(MigrationItem(**{**item.__dict__, "action": "copied"}))
         finally:
-            discard_temporary_file(temp_path, temp_info)
+            integrity.discard_temporary_file(temp_path, temp_info)
     return MigrationReport(
         report.source_root, report.destination_root, False, tuple(copied), (),
         report.provenance, True, True,
