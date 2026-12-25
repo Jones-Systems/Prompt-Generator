@@ -40,6 +40,8 @@ Independent correctness and security/privacy review of `3563c293218119daae0557ea
 ## Next Action
 
 Obtain exact-revision correctness and security/privacy review of the frozen candidate. Remediate and re-review any blocking finding before the reachable-history privacy scan, normal task-branch push, and draft pull request publication.
+
+Update 2026-12-25: PR #1 merged 2026-09-29; this action is closed.
 <!-- codex-section:end id="worknote.prompt-generator-mvp#ctx.next-action.001" -->
 
 <!-- codex-section:begin id="worknote.prompt-generator-mvp#ctx.blocker-decision.001" -->

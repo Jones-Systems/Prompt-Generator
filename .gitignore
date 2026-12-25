@@ -1,0 +1,4 @@
+__pycache__/
+*.egg-info/
+# The package has no dependencies to lock. Remove this line when it gains one.
+/uv.lock

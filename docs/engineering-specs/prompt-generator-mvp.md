@@ -263,7 +263,7 @@ Canonical JSON v1 rejects unknown fields and unsafe numbers. Project and prompt 
   "objective": "Integrate CLI, documentation, CI, public boundary checks, and the final affected test suite.",
   "context_refs": ["spec.prompt-generator-mvp#ctx.project-summary.001", "spec.prompt-generator-mvp#test.mvp.001"],
   "read_scope": ["src/prompt_generator", "schemas", "templates", "examples"],
-  "write_scope": ["src/prompt_generator/__init__.py", "src/prompt_generator/__main__.py", "src/prompt_generator/cli.py", "README.md", "docs/security.md", "docs/migration.md", ".github/workflows/ci.yml", "tests/test_cli.py", "tests/test_publication_safety.py"],
+  "write_scope": ["src/prompt_generator/__init__.py", "src/prompt_generator/__main__.py", "src/prompt_generator/cli.py", "README.md", "docs/security.md", "docs/migration.md", ".github/workflows/ci.yml", "tests/test_cli_e2e.py", "tests/test_publication_safety.py"],
   "requires": ["spec.prompt-generator-mvp#req.mvp.001"],
   "produces": [],
   "dependencies": ["spec.prompt-generator-mvp#task.foundation.001", "spec.prompt-generator-mvp#task.generation.001", "spec.prompt-generator-mvp#task.modes.001", "spec.prompt-generator-mvp#task.catalog-migration.001"],

@@ -20,6 +20,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out public tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -49,5 +50,5 @@ jobs:
           trap cleanup_smoke EXIT HUP INT TERM
           uv venv --python 3.13 "$smoke_root/venv"
           uv pip install --python "$smoke_root/venv/bin/python" --no-deps "$wheel"
-          (cd / && "$smoke_root/venv/bin/python" -c 'from prompt_generator import SCHEMA_RESOURCE_FILES, schema_digest, schema_resource; assert set(SCHEMA_RESOURCE_FILES) == {"catalog", "identity-registry", "migration-report", "private-reference", "prompt", "review"}; assert all(schema_resource(kind).is_file() and schema_digest(kind).startswith("sha256:") for kind in SCHEMA_RESOURCE_FILES)')
+          (cd / && "$smoke_root/venv/bin/python" -c 'from prompt_generator import LEVEL_1, LEVEL_2, LEVEL_3, SCHEMA_RESOURCE_FILES, load_mode_template, schema_digest, schema_resource; assert set(SCHEMA_RESOURCE_FILES) == {"catalog", "identity-registry", "migration-report", "private-reference", "prompt", "review"}; assert all(schema_resource(kind).is_file() and schema_digest(kind).startswith("sha256:") for kind in SCHEMA_RESOURCE_FILES); assert all(load_mode_template(mode)["mode"] == mode for mode in (LEVEL_1, LEVEL_2, LEVEL_3))')
           (cd / && "$smoke_root/venv/bin/prompt-generator" --help >/dev/null)

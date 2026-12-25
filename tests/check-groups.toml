@@ -3,7 +3,7 @@ schema = "codex.v3-check-groups/v1"
 [groups.contracts-identity]
 summary = "Schema, project, prompt identity, lineage, aliases, and catalog behavior."
 covers = ["strict versioned contracts", "opaque project identity", "qualified prompt identity and lineage"]
-direct_surfaces = ["schemas/", "src/prompt_generator/contracts.py", "src/prompt_generator/identity.py", "src/prompt_generator/catalog.py"]
+direct_surfaces = ["schemas/", "src/prompt_generator/schemas/", "src/prompt_generator/contracts.py", "src/prompt_generator/identity.py", "src/prompt_generator/catalog.py"]
 tests = ["tests/test_contracts_identity.py"]
 
 [groups.generation-integrity]
@@ -39,11 +39,11 @@ tests = ["tests/test_coordination.py"]
 [groups.package-cli]
 summary = "Installed library and CLI command surface."
 covers = ["package installation", "CLI parsing and exit behavior", "public-only runtime dependency boundary"]
-direct_surfaces = ["pyproject.toml", "src/prompt_generator/cli.py", "README.md"]
+direct_surfaces = ["pyproject.toml", "src/prompt_generator/__init__.py", "src/prompt_generator/__main__.py", "src/prompt_generator/cli.py", "README.md"]
 tests = ["tests/test_cli_e2e.py"]
 
 [groups.publication-safety]
 summary = "Public/private isolation and publication candidate safety."
 covers = ["synthetic-only public fixtures", "no private dependency", "bounded privacy scanning"]
-direct_surfaces = ["AGENTS.md", ".github/workflows/", "docs/security.md", "tests/test_publication_safety.py"]
+direct_surfaces = ["AGENTS.md", ".github/workflows/", "docs/", "tests/test_publication_safety.py"]
 tests = ["tests/test_public_private_boundary.py", "tests/test_publication_safety.py"]
