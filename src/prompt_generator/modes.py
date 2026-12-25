@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .contracts import ContractError, canonical_json_bytes, canonical_json_loads
+from .contracts import ContractError, _diagnostic_field_names, canonical_json_bytes, canonical_json_loads
 
 
 MODE_SCHEMA_VERSION = 1
@@ -106,11 +106,11 @@ def _strict_keys(
     name: str,
 ) -> None:
     missing = sorted(required - set(value))
-    unknown = sorted(set(value) - allowed)
+    unknown = set(value) - allowed
     if missing:
         raise ModeValidationError(f"{name} is missing required field(s): {', '.join(missing)}")
     if unknown:
-        raise ModeValidationError(f"{name} has unknown field(s): {', '.join(unknown)}")
+        raise ModeValidationError(f"{name} has unknown field(s): {_diagnostic_field_names(unknown)}")
 
 
 def _text(value: Any, name: str) -> str:

@@ -12,12 +12,15 @@ import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import stat
 import sys
 from typing import Any, Mapping, Sequence
 
 from .catalog import PromptCatalog, validate_prompt
 from .contracts import (
     ContractError,
+    _diagnostic_field_names,
+    _diagnostic_text,
     canonical_json_bytes,
     canonical_json_loads,
     parse_json_bytes,
@@ -139,7 +142,12 @@ def _write_bytes(path: str, data: bytes, *, expected: bytes | None | object = _U
         if current != expected:
             raise CLIError(f"output changed during dispatch operation: {path}")
     try:
-        atomic_write_bytes(target, data, replace=target.exists(), mode=0o644)
+        try:
+            mode = stat.S_IMODE(target.lstat().st_mode)
+        except FileNotFoundError:
+            atomic_write_bytes(target, data, mode=0o600)
+        else:
+            atomic_write_bytes(target, data, replace=True, mode=mode)
     except OSError as exc:
         raise CLIError(f"cannot write output: {path}") from exc
 
@@ -163,7 +171,7 @@ def _strict_mapping(value: Any, *, name: str, required: set[str], allowed: set[s
         if missing:
             details.append(f"missing {sorted(missing)}")
         if unknown:
-            details.append(f"unknown {sorted(unknown)}")
+            details.append(f"unknown field(s): {_diagnostic_field_names(unknown)}")
         raise CLIError(f"{name} has invalid fields ({'; '.join(details)})")
     return value
 
@@ -447,7 +455,10 @@ def _read_store(root: str) -> GenerationStore:
 
 
 def _result_for_validated(kind: str, value: Any) -> dict[str, Any]:
-    return {"valid": True, "kind": kind, "digest": _digest(value), "document": value}
+    result = {"valid": True, "kind": kind, "digest": _digest(value)}
+    if kind != "mode-request":
+        result["document"] = value
+    return result
 
 
 def _run_validate(args: argparse.Namespace) -> int:
@@ -722,8 +733,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.handler(args))
-    except (CLIError, ContractError, OSError, ValueError, KeyError, TypeError) as exc:
-        print(f"prompt-generator: error: {exc}", file=sys.stderr)
+    except (CLIError, ContractError, OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+        message = "JSON nesting is too deep" if isinstance(exc, RecursionError) else _diagnostic_text(str(exc), limit=512)
+        print(f"prompt-generator: error: {message}", file=sys.stderr)
         return 2
 
 

@@ -46,6 +46,10 @@ may be rendered only with explicit `ephemeral=True` caller authorization. The
 renderer does not mint or persist workspace handles. Level 2 and Level 1
 remain nondispatchable synthetic contracts.
 
+Validating a mode request emits a summary with `valid`, `kind`, and `digest`.
+Dispatch ledgers and saved import plans start with owner-only read and write
+permissions, and rewrites keep the existing file permissions.
+
 ## Determinism and safety
 
 Canonical JSON rejects duplicate keys, BOMs, non-finite or fractional numbers,

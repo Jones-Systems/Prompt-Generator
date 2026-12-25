@@ -59,11 +59,32 @@ class SchemaValidationError(ContractError):
     """Raised when a document does not satisfy its strict JSON Schema."""
 
 
+def _diagnostic_text(value: str, *, limit: int = 80) -> str:
+    """Escape nonprinting characters and bound the text shown to the caller."""
+
+    if len(value) <= limit and value.isprintable():
+        return value
+    parts = []
+    remaining = limit - 3
+    for char in value:
+        part = char if char.isprintable() else ascii(char)[1:-1]
+        if len(part) > remaining:
+            return "".join(parts) + "..."
+        parts.append(part)
+        remaining -= len(part)
+    return "".join(parts)
+
+
+def _diagnostic_field_names(fields: set[Any]) -> str:
+    names = sorted(_diagnostic_text(field if isinstance(field, str) else type(field).__name__) for field in fields)
+    return ", ".join(names[:5] + (["..."] if len(names) > 5 else []))
+
+
 def _duplicate_rejecting_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = OrderedDict()
     for key, value in pairs:
         if key in result:
-            raise DuplicateKeyError(f"duplicate JSON object key: {key!r}")
+            raise DuplicateKeyError(f"duplicate JSON object key: {_diagnostic_text(key)}")
         result[key] = value
     return result
 
@@ -72,36 +93,44 @@ def _reject_constant(value: str) -> Any:
     raise CanonicalJSONError(f"non-finite JSON number is not supported: {value}")
 
 
-def _check_json_value(value: Any, path: str = "$", *, allow_bytes: bool = False) -> None:
+def _render_json_path(path: list[str | int]) -> str:
+    steps = (f"[{step}]" if isinstance(step, int) else f".{_diagnostic_text(step)}" for step in path)
+    return _diagnostic_text("$" + "".join(steps), limit=200)
+
+
+def _check_json_value(value: Any, path: list[str | int]) -> None:
+    # Keep only the current path and format it if validation fails.
     if value is None or isinstance(value, (str, bool, int)):
         if isinstance(value, int) and not isinstance(value, bool):
             if value < -(2**53 - 1) or value > 2**53 - 1:
-                raise CanonicalJSONError(f"integer outside interoperable range at {path}")
+                raise CanonicalJSONError(f"integer outside interoperable range at {_render_json_path(path)}")
         return
     if isinstance(value, float):
         if not math.isfinite(value):
-            raise CanonicalJSONError(f"non-finite number at {path}")
-        raise CanonicalJSONError(f"fractional number is not supported at {path}")
-    if allow_bytes and isinstance(value, bytes):
-        return
+            raise CanonicalJSONError(f"non-finite number at {_render_json_path(path)}")
+        raise CanonicalJSONError(f"fractional number is not supported at {_render_json_path(path)}")
     if isinstance(value, Mapping):
         for key, child in value.items():
             if not isinstance(key, str):
-                raise CanonicalJSONError(f"JSON object key is not a string at {path}")
-            _check_json_value(child, f"{path}.{key}", allow_bytes=allow_bytes)
+                raise CanonicalJSONError(f"JSON object key is not a string at {_render_json_path(path)}")
+            path.append(key)
+            _check_json_value(child, path)
+            path.pop()
         return
     if isinstance(value, (list, tuple)):
         for index, child in enumerate(value):
-            _check_json_value(child, f"{path}[{index}]", allow_bytes=allow_bytes)
+            path.append(index)
+            _check_json_value(child, path)
+            path.pop()
         return
-    raise CanonicalJSONError(f"unsupported JSON value at {path}: {type(value).__name__}")
+    raise CanonicalJSONError(f"unsupported JSON value at {_render_json_path(path)}: {type(value).__name__}")
 
 
 def canonical_json_bytes(value: Any) -> bytes:
     """Return canonical JSON v1 bytes, including exactly one final LF."""
 
-    _check_json_value(value)
     try:
+        _check_json_value(value, [])
         rendered = json.dumps(
             value,
             ensure_ascii=False,
@@ -110,6 +139,10 @@ def canonical_json_bytes(value: Any) -> bytes:
             separators=(",", ":"),
         )
         result = (rendered + "\n").encode("utf-8", "strict")
+    except ContractError:
+        raise
+    except RecursionError as exc:
+        raise CanonicalJSONError("JSON nesting is too deep") from exc
     except (UnicodeEncodeError, TypeError, ValueError) as exc:
         raise CanonicalJSONError(str(exc)) from exc
     if result.count(b"\n") != 1 or not result.endswith(b"\n"):
@@ -142,11 +175,13 @@ def parse_json_bytes(data: bytes | bytearray | str, *, canonical: bool = False) 
             object_pairs_hook=_duplicate_rejecting_pairs,
             parse_constant=_reject_constant,
         )
+        _check_json_value(value, [])
     except ContractError:
         raise
+    except RecursionError as exc:
+        raise CanonicalJSONError("JSON nesting is too deep") from exc
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
         raise CanonicalJSONError(f"invalid JSON: {exc}") from exc
-    _check_json_value(value)
     if canonical:
         if not raw.endswith(b"\n") or raw.endswith(b"\n\n"):
             raise CanonicalJSONError("canonical JSON requires exactly one final LF")
@@ -182,6 +217,7 @@ def _type_matches(value: Any, expected: str) -> bool:
 
 
 def _validate_schema(value: Any, schema: Mapping[str, Any], path: str = "$") -> None:
+    path = _diagnostic_text(path, limit=200)
     expected_types = schema.get("type")
     if expected_types is not None:
         types = expected_types if isinstance(expected_types, list) else [expected_types]
@@ -224,7 +260,7 @@ def _validate_schema(value: Any, schema: Mapping[str, Any], path: str = "$") -> 
             unknown = set(value) - set(properties)
             if unknown:
                 raise SchemaValidationError(
-                    f"{path}: unknown field(s): {', '.join(sorted(unknown))}"
+                    f"{path}: unknown field(s): {_diagnostic_field_names(unknown)}"
                 )
         for key, child in value.items():
             if key in properties:

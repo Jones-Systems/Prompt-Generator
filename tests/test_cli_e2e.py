@@ -14,6 +14,7 @@ from prompt_generator.cli import main
 from prompt_generator.contracts import canonical_json_bytes, canonical_json_loads
 from prompt_generator.migration import copy_then_verify
 from prompt_generator.identity import project_id_from_seed, qualify_prompt_id
+from prompt_generator.modes import LEVEL_3, load_mode_template
 from prompt_generator.reviews import ReviewLedger, digest
 
 
@@ -222,6 +223,73 @@ class CLIE2ETests(unittest.TestCase):
                             self.assertFalse(destination.exists())
                             self.assertNotEqual(status, 0)
                             self.assertTrue(errors)
+
+
+    def test_local_outputs_use_private_defaults_and_keep_existing_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.txt"
+            source.write_text("synthetic input\n", encoding="utf-8")
+            plan = root / "plan.json"
+            ledger = root / "ledger.json"
+            request = root / "request.json"
+            dispatch = {
+                "schema_version": 1,
+                "kind": "dispatch-request",
+                "prompt_id": f"{PROJECT}:A1",
+                "revision": 1,
+                "carrier": {"carrier_id": "synthetic-carrier", "dispatchable": False, "kind": "markdown"},
+                "payload_digest": "sha256:" + "a" * 64,
+            }
+            plan_args = ("import", str(source), str(root / "destination"), "--dry-run", "--plan", str(plan))
+            for revision, mode in ((1, 0o600), (2, 0o640)):
+                dispatch["revision"] = revision
+                request.write_bytes(canonical_json_bytes(dispatch))
+                for target, args in ((plan, plan_args), (ledger, ("dispatch", "record", str(ledger), str(request)))):
+                    with self.subTest(target=target.name, revision=revision):
+                        status, _, errors = self.invoke(*args)
+                        self.assertEqual(status, 0, errors)
+                        self.assertEqual(target.stat().st_mode & 0o777, mode)
+                if revision == 1:
+                    plan.chmod(0o640)
+                    ledger.chmod(0o640)
+
+    def test_validate_reports_excess_json_nesting_as_an_input_error(self) -> None:
+        import sys
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "document.json"
+            depth = sys.getrecursionlimit() + 1
+            path.write_bytes(b"[" * depth + b"]" * depth + b"\n")
+            status, output, error = self.invoke("validate", str(path))
+        self.assertEqual((status, output), (2, ""))
+        self.assertIn("JSON nesting is too deep", error)
+
+    def test_validate_error_is_one_printable_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "missing\nfile.json"
+            status, output, error = self.invoke("validate", str(path))
+        self.assertEqual((status, output), (2, ""))
+        self.assertEqual(error.count("\n"), 1)
+        self.assertTrue(error.removesuffix("\n").isprintable())
+        self.assertIn(r"missing\nfile.json", error)
+
+    def test_mode_request_validation_returns_only_a_summary(self) -> None:
+        document = load_mode_template(LEVEL_3)
+        raw = canonical_json_bytes(document)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mode.json"
+            path.write_bytes(raw)
+            for options in ((), ("--kind", "mode-request")):
+                with self.subTest(options=options):
+                    status, output, error = self.invoke("validate", str(path), *options)
+                    self.assertEqual((status, error), (0, ""))
+                    self.assertEqual(canonical_json_loads(output), {
+                        "valid": True,
+                        "kind": "mode-request",
+                        "digest": digest(raw),
+                    })
+                    self.assertNotIn(document["project_request"]["workspace_handle"], output)
 
 
 if __name__ == "__main__":
