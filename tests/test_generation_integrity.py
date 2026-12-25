@@ -132,7 +132,7 @@ class PathTests(unittest.TestCase):
         real_open = os.open
 
         def no_directory(path, flags, *args, **kwargs):
-            if flags & os.O_DIRECTORY:
+            if Path(path).is_dir():
                 raise PermissionError(errno.EACCES, "Permission denied", str(path))
             return real_open(path, flags, *args, **kwargs)
 
@@ -174,6 +174,16 @@ class PathTests(unittest.TestCase):
                     atomic_write_bytes(target, b"replacement", replace=True, expected=b"original")
             self.assertEqual(target.read_bytes(), b"original")
             self.assertEqual(list(Path(directory).iterdir()), [target])
+
+    def test_atomic_output_accepts_platforms_without_optional_open_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "output"
+            with mock.patch.dict(os.__dict__):
+                os.__dict__.pop("O_NOFOLLOW", None)
+                os.__dict__.pop("O_DIRECTORY", None)
+                atomic_write_bytes(target, b"first")
+                atomic_write_bytes(target, b"second", replace=True, expected=b"first")
+            self.assertEqual(target.read_bytes(), b"second")
 
     def test_symlink_escape_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

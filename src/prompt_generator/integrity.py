@@ -207,7 +207,12 @@ def atomic_write_bytes(
             current = os.fdopen(os.open(target, flags), "rb")
             flock(current, LOCK_EX | LOCK_NB)
             original = os.fstat(current.fileno())
-            if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1 or current.read(len(expected) + 1) != expected:
+            if (
+                not stat.S_ISREG(original.st_mode)
+                or original.st_nlink != 1
+                or _output_version(target.lstat()) != _output_version(original)
+                or current.read(len(expected) + 1) != expected
+            ):
                 raise IntegrityError(f"output changed before publication: {target}")
         fd, temporary_name = tempfile.mkstemp(prefix=".prompt-write-", dir=str(parent))
         temporary = Path(temporary_name)

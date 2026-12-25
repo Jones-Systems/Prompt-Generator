@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import time
 from typing import Any, Iterable, Mapping
@@ -144,6 +145,23 @@ def _coerce_provenance(value: MigrationProvenance | Mapping[str, Any] | None) ->
     )
 
 
+def _macos_root_alias(path: Path) -> Path:
+    # macOS uses these root aliases for system paths, including TMPDIR.
+    if sys.platform != "darwin" or path.anchor != "/" or len(path.parts) < 2:
+        return path
+    name = path.parts[1]
+    if name not in {"etc", "tmp", "var"}:
+        return path
+    private = Path("/private") / name
+    try:
+        target = Path("/").joinpath(name).readlink()
+    except OSError:
+        return path
+    if target in {private, private.relative_to("/")}:
+        return private.joinpath(*path.parts[2:])
+    return path
+
+
 def _absolute_path(path: Path) -> Path:
     """Return an absolute lexical path without following symlinks."""
 
@@ -163,7 +181,7 @@ def _reject_symlink_components(path: Path) -> Path:
     immediately before publication.
     """
 
-    absolute = _absolute_path(path)
+    absolute = _macos_root_alias(_absolute_path(path))
     cursor = Path(absolute.parts[0])
     for part in absolute.parts[1:]:
         cursor /= part
