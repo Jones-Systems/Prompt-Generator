@@ -160,25 +160,21 @@ def _macos_root_alias(path: Path) -> Path:
     return path
 
 
-def _absolute_path(path: Path) -> Path:
-    """Return an absolute lexical path without following symlinks."""
-
-    return Path(os.path.abspath(os.fspath(path)))
-
-
 def _reject_symlink_components(path: Path) -> Path:
-    """Reject every existing symlink component before any path is used.
+    """Bind a local path without following user-controlled symlinks."""
 
-    ``Path.resolve`` is deliberately not used here.  Resolving first would
-    turn a destination containing a link into an apparently valid path below
-    the link target, which is exactly the escape this module must reject.
-    Missing components are allowed for destinations and are checked again
-    immediately before publication.
-    """
-
-    absolute = _macos_root_alias(_absolute_path(path))
-    cursor = Path(absolute.parts[0])
-    for part in absolute.parts[1:]:
+    absolute = path if path.is_absolute() else Path.cwd() / path
+    if absolute.anchor == "//":
+        raise UnsafeMigrationPathError("ambiguous double-leading path separator")
+    bound = _macos_root_alias(absolute)
+    if bound != absolute and ".." in absolute.parts:
+        raise UnsafeMigrationPathError("symlink path component before parent traversal")
+    cursor = Path(bound.anchor)
+    parts = bound.parts[1:]
+    for index, part in enumerate(parts):
+        if part == "..":
+            cursor = cursor.parent
+            continue
         cursor /= part
         try:
             mode = cursor.lstat().st_mode
@@ -188,8 +184,9 @@ def _reject_symlink_components(path: Path) -> Path:
             raise MigrationError(f"cannot inspect path: {cursor}") from exc
         if stat.S_ISLNK(mode):
             raise UnsafeMigrationPathError(f"symlink path component is not allowed: {cursor}")
-    return absolute
-
+        if index < len(parts) - 1 and not stat.S_ISDIR(mode):
+            raise UnsafeMigrationPathError(f"path ancestor is not a real directory: {cursor}")
+    return cursor
 
 def _root(path: Path, *, exists: bool) -> Path:
     absolute = _reject_symlink_components(path)

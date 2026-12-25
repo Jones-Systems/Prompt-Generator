@@ -39,6 +39,7 @@ from .migration import (
     dry_run_import,
 )
 from .modes import validate_mode
+from .paths import assert_regular_output
 from .reviews import ReviewLedger
 
 
@@ -80,12 +81,9 @@ _UNSET = object()
 
 
 @contextmanager
-def _dispatch_ledger_lock(path: str):
+def _dispatch_ledger_lock(target: Path):
     """Serialize one complete dispatch ledger load/check/write operation."""
 
-    if path == "-":
-        raise CLIError("dispatch ledger must be a local path")
-    target = Path(path)
     parent = target.parent
     if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
         raise CLIError(f"dispatch ledger parent is not a real directory: {parent}")
@@ -99,9 +97,9 @@ def _dispatch_ledger_lock(path: str):
     try:
         fd = os.open(lock_path, flags, 0o600)
     except FileExistsError as exc:
-        raise CLIError(f"dispatch ledger is busy: {path}") from exc
+        raise CLIError(f"dispatch ledger is busy: {target}") from exc
     except OSError as exc:
-        raise CLIError(f"cannot lock dispatch ledger: {path}") from exc
+        raise CLIError(f"cannot lock dispatch ledger: {target}") from exc
     try:
         os.write(fd, b"prompt-generator dispatch ledger lock\n")
         os.fsync(fd)
@@ -112,10 +110,15 @@ def _dispatch_ledger_lock(path: str):
             lock_path.unlink()
         except FileNotFoundError:
             pass
-def _read_bytes(path: str) -> bytes:
+
+def _bind_path(path: str) -> Path:
+    return _reject_symlink_components(Path(path))
+
+
+def _read_bytes(path: str | Path) -> bytes:
     if path == "-":
         return sys.stdin.buffer.read()
-    target = Path(path)
+    target = _bind_path(path) if isinstance(path, str) else path
     if target.is_symlink() or not target.exists() or not target.is_file():
         raise CLIError(f"input is not a safe regular file: {path}")
     try:
@@ -153,13 +156,10 @@ def _output_mode(path: Path) -> int:
     return mode
 
 
-def _write_bytes(path: str, data: bytes, *, expected: bytes | None | object = _UNSET) -> None:
+def _write_bytes(target: Path, data: bytes, *, expected: bytes | None | object = _UNSET) -> None:
     options: dict[str, Any] = {"mode": 0o644}
-    if path == "-":
-        raise CLIError("a local output path is required; refusing to write binary data to stdout")
-    target = _reject_symlink_components(Path(path))
     if target.is_symlink():
-        raise CLIError(f"output is a symlink: {path}")
+        raise CLIError(f"output is a symlink: {target}")
     options["mode"] = _output_mode(target)
     parent = target.parent
     if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
@@ -169,14 +169,14 @@ def _write_bytes(path: str, data: bytes, *, expected: bytes | None | object = _U
     options["replace"] = target.exists()
     if expected is not _UNSET:
         if target.is_symlink():
-            raise CLIError(f"output is a symlink: {path}")
+            raise CLIError(f"output is a symlink: {target}")
         current = target.read_bytes() if target.exists() else None
         if current != expected:
-            raise CLIError(f"output changed during dispatch operation: {path}")
+            raise CLIError(f"output changed during dispatch operation: {target}")
     try:
         atomic_write_bytes(target, data, **options)
     except OSError as exc:
-        raise CLIError(f"cannot write output: {path}") from exc
+        raise CLIError(f"cannot write output: {target}") from exc
 
 
 def _emit(value: Any) -> None:
@@ -474,7 +474,7 @@ def _load_catalog(path: str) -> PromptCatalog:
 def _read_store(root: str) -> GenerationStore:
     """Open an existing generation root without creating read-only state."""
 
-    target = Path(root)
+    target = _bind_path(root)
     generations = target / ".generations"
     if target.is_symlink() or not target.is_dir() or generations.is_symlink() or not generations.is_dir():
         raise CLIError(f"generation root is unavailable or unsafe: {root}")
@@ -489,13 +489,14 @@ def _result_for_validated(kind: str, value: Any) -> dict[str, Any]:
 
 
 def _run_validate(args: argparse.Namespace) -> int:
-    kind, value = _validate_value(_read_bytes(args.path), args.kind, source_name=args.path)
+    path = args.path if args.path == "-" else _bind_path(args.path)
+    kind, value = _validate_value(_read_bytes(path), args.kind, source_name=str(path))
     _emit(_result_for_validated(kind, value))
     return 0
 
 
 def _run_generate(args: argparse.Namespace) -> int:
-    root = _resolve_option(args.output, args.root_option, name="output")
+    root = _bind_path(_resolve_option(args.output, args.root_option, name="output"))
     result = GenerationStore(root).publish(_load_catalog(args.catalog))
     _emit({
         "generation_id": result.generation_id,
@@ -581,38 +582,34 @@ def _load_dispatch_request(args: argparse.Namespace) -> DispatchRequest:
         raise CLIError(f"invalid dispatch request: {exc}") from exc
 
 
-def _load_dispatch_ledger(path: str) -> DispatchLedger:
-    target = Path(path)
-    if not target.exists():
-        return DispatchLedger()
-    value = _read_json(path)
+def _load_dispatch_ledger(target: Path) -> tuple[DispatchLedger, bytes | None]:
+    if not target.exists() and not target.is_symlink():
+        return DispatchLedger(), None
+    raw = _read_bytes(target)
     try:
-        return DispatchLedger.from_dict(value)
+        return DispatchLedger.from_dict(canonical_json_loads(raw)), raw
     except (ValueError, KeyError, TypeError) as exc:
         raise CLIError(f"invalid dispatch ledger: {exc}") from exc
 
 
 def _run_dispatch(args: argparse.Namespace, *, record: bool) -> int:
     ledger_path = _resolve_option(args.ledger, args.ledger_option, name="ledger")
-    with _dispatch_ledger_lock(ledger_path):
-        target = Path(ledger_path)
-        if target.is_symlink():
-            raise CLIError(f"input is not a safe regular file: {ledger_path}")
-        expected = _read_bytes(ledger_path) if target.exists() else None
-        ledger = _load_dispatch_ledger(ledger_path)
-        request = _load_dispatch_request(args)
-        if not record:
-            decision = ledger.check(request)
-            result = decision.to_dict()
-            status = 0 if decision.allowed else 1
-        else:
-            entry = ledger.record(request)
-            _write_bytes(ledger_path, ledger.to_bytes(), expected=expected)
-            result = {"record": entry.to_dict(), "ledger": ledger.to_dict()}
-            status = 0
-    _emit(result)
-    return status
-
+    if ledger_path == "-":
+        raise CLIError("dispatch ledger must be a local path")
+    target = assert_regular_output(_bind_path(ledger_path), allow_existing=True)
+    request = _load_dispatch_request(args)
+    if not record:
+        # A read-only check needs no lock.
+        ledger, _ = _load_dispatch_ledger(target)
+        decision = ledger.check(request)
+        _emit(decision.to_dict())
+        return 0 if decision.allowed else 1
+    with _dispatch_ledger_lock(target):
+        ledger, expected = _load_dispatch_ledger(target)
+        entry = ledger.record(request)
+        _write_bytes(target, ledger.to_bytes(), expected=expected)
+    _emit({"record": entry.to_dict(), "ledger": ledger.to_dict()})
+    return 0
 
 def _load_provenance(path: str | None) -> MigrationProvenance | None:
     if path is None:
@@ -630,22 +627,26 @@ def _run_migration(args: argparse.Namespace) -> int:
         raise CLIError("--apply and --dry-run are mutually exclusive")
     if not args.apply and not args.dry_run:
         args.dry_run = True
+    if args.plan in ("", "-"):
+        raise CLIError("--plan requires a local path")
+    plan_path = _bind_path(args.plan) if args.plan is not None else None
+    source = _bind_path(args.source)
+    destination = _bind_path(args.destination)
     provenance = _load_provenance(args.provenance)
-    plan = dry_run_import(args.source, args.destination, provenance=provenance)
+    plan = dry_run_import(source, destination, provenance=provenance)
     plan_bytes = plan.to_bytes()
     selected_plan = plan
     plan_digest = sha256_digest(plan_bytes)
-    if args.plan and args.dry_run:
-        plan_path = Path(args.plan)
+    if plan_path is not None and args.dry_run:
         source_path = Path(plan.source_root)
-        if plan_path.resolve().is_relative_to(source_path.resolve()):
+        if plan_path.is_relative_to(source_path):
             raise CLIError("migration plan must be outside the source")
         if plan_path.exists() and any(plan_path.samefile(item.source) for item in plan.items):
             raise CLIError("migration plan must not alias a source file")
-        _write_bytes(args.plan, plan_bytes)
+        _write_bytes(plan_path, plan_bytes)
     if args.apply:
-        if args.plan:
-            supplied = _read_bytes(args.plan)
+        if plan_path is not None:
+            supplied = _read_bytes(plan_path)
             if supplied != plan_bytes:
                 raise CLIError("migration plan changed; refusing apply")
             try:
@@ -659,7 +660,7 @@ def _run_migration(args: argparse.Namespace) -> int:
             _emit({"plan": plan.to_dict(), "plan_digest": plan_digest})
             return 1
         applied = copy_then_verify(
-            args.source, args.destination, provenance=provenance, plan=selected_plan,
+            source, destination, provenance=provenance, plan=selected_plan,
         )
         _emit({"plan": plan.to_dict(), "plan_digest": plan_digest, "result": applied.to_dict()})
         return 0 if applied.ok and applied.verified else 1

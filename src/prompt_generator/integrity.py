@@ -9,9 +9,13 @@ Markdown framing cannot be confused with a change to the canonical payload.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import hashlib
 import os
 from pathlib import Path
+import shutil
+import stat
+import sys
 import tempfile
 from typing import Any, Mapping
 
@@ -119,6 +123,89 @@ def read_file_integrity(path: str | os.PathLike[str], *, reject_links: bool = Tr
     return IntegrityRecord.from_bytes(target.read_bytes())
 
 
+_UNSUPPORTED_LINK = {errno.EPERM, errno.EMLINK, errno.EXDEV, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}
+
+
+def _rename_noreplace(source: Path, target: Path) -> bool:
+    """Use a native exclusive rename when the platform and volume offer it."""
+
+    if os.name == "nt":
+        source.rename(target)
+        return True
+    if sys.platform not in {"darwin", "linux"}:
+        return False
+
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(source), os.fsencode(target)
+    if sys.platform == "darwin":
+        rename = getattr(libc, "renamex_np", None)
+        if rename is None:
+            return False
+        rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        result = rename(old, new, 0x4)  # RENAME_EXCL
+    else:
+        rename = getattr(libc, "renameat2", None)
+        if rename is None:
+            return False
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        result = rename(-100, old, -100, new, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    if result == 0:
+        return True
+    error = ctypes.get_errno()
+    if error in {errno.EINVAL, errno.EXDEV, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}:
+        return False
+    raise OSError(error, os.strerror(error), target)
+
+
+def _copy_to_exclusive_output(temporary: Path, target: Path) -> None:
+    """Copy from private staging into a file claimed with O_EXCL."""
+
+    mode = stat.S_IMODE(temporary.lstat().st_mode)
+    with tempfile.TemporaryDirectory(prefix=".prompt-stage-", dir=target.parent) as directory:
+        staging = Path(directory)
+        if staging.stat().st_mode & 0o077:
+            raise IntegrityError("cannot keep the publication staging directory private")
+        source = temporary.rename(staging / "output")
+        with source.open("rb") as stream:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            fd = os.open(target, flags, 0o600)
+            original = os.fstat(fd)
+            try:
+                with os.fdopen(fd, "wb") as output:
+                    if original.st_mode & 0o077:
+                        raise IntegrityError("cannot keep an incomplete output private")
+                    shutil.copyfileobj(stream, output)
+                    output.flush()
+                    os.fchmod(output.fileno(), mode)
+                    os.fsync(output.fileno())
+            except BaseException:
+                try:
+                    if os.path.samestat(original, target.lstat()):
+                        target.unlink()
+                except FileNotFoundError:
+                    pass
+                raise
+
+
+def publish_new_file(temporary: Path, target: Path) -> None:
+    """Publish a prepared file without replacing an existing directory entry."""
+
+    try:
+        os.link(temporary, target)
+    except (AttributeError, NotImplementedError):
+        pass
+    except OSError as exc:
+        if exc.errno not in _UNSUPPORTED_LINK:
+            raise
+    else:
+        temporary.unlink()
+        return
+    if not _rename_noreplace(temporary, target):
+        _copy_to_exclusive_output(temporary, target)
+
+
 def verify_file_integrity(
     path: str | os.PathLike[str],
     expected: IntegrityRecord | Mapping[str, Any],
@@ -165,7 +252,10 @@ def atomic_write_bytes(
             os.fsync(stream.fileno())
         if temporary.is_symlink() or temporary.stat().st_nlink != 1:
             raise IntegrityError("temporary output target changed unexpectedly")
-        os.replace(temporary, target)
+        if replace:
+            os.replace(temporary, target)
+        else:
+            publish_new_file(temporary, target)
         temporary = None
         directory_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
