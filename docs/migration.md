@@ -16,11 +16,13 @@ The dry-run report includes every source and target path, byte count, SHA-256
 source digest, detected prompt identity/revision when present, collision/error
 status, and optional provenance. The report itself is canonical JSON. Applying
 recomputes the plan and, when `--plan` is supplied, requires byte-for-byte
-equality with the saved plan before writing. Each new target is written through
-a same-directory temporary, verified by digest, and then published with a hard
-link that fails if the target already exists, so the destination filesystem
-must support hard links. An existing different target is a collision and is
-never overwritten; an existing equal target is idempotently unchanged. One
+equality with the saved plan before writing. Each new target is prepared in
+the destination directory, verified by digest, and published without replacing
+an existing name. Publication uses a hard link or an exclusive rename when
+supported. Otherwise it copies from a private staging directory into a newly
+claimed file. This last method can expose the file before the copy completes.
+An existing different target is a collision and is never overwritten; an
+existing equal target is idempotently unchanged. One
 collision or error stops the whole apply before anything is written.
 
 `--dry-run --plan` writes only to a new path, an empty file, or an earlier

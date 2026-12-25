@@ -162,28 +162,21 @@ def _macos_root_alias(path: Path) -> Path:
     return path
 
 
-def _absolute_path(path: Path) -> Path:
-    """Return an absolute lexical path without following symlinks."""
+def _reject_symlink_components(path: Path) -> Path:
+    """Bind a local path without following user-controlled symlinks."""
 
-    absolute = Path(os.path.abspath(os.fspath(path)))
+    absolute = path if path.is_absolute() else Path.cwd() / path
     if absolute.anchor == "//":
         raise UnsafeMigrationPathError("ambiguous double-leading path separator")
-    return absolute
-
-
-def _reject_symlink_components(path: Path) -> Path:
-    """Reject every existing symlink component before any path is used.
-
-    ``Path.resolve`` is deliberately not used here.  Resolving first would
-    turn a destination containing a link into an apparently valid path below
-    the link target, which is exactly the escape this module must reject.
-    Missing components are allowed for destinations and are checked again
-    immediately before publication.
-    """
-
-    absolute = _macos_root_alias(_absolute_path(path))
-    cursor = Path(absolute.parts[0])
-    for part in absolute.parts[1:]:
+    bound = _macos_root_alias(absolute)
+    if bound != absolute and ".." in absolute.parts:
+        raise UnsafeMigrationPathError("symlink path component before parent traversal")
+    cursor = Path(bound.anchor)
+    parts = bound.parts[1:]
+    for index, part in enumerate(parts):
+        if part == "..":
+            cursor = cursor.parent
+            continue
         cursor /= part
         try:
             mode = cursor.lstat().st_mode
@@ -193,10 +186,9 @@ def _reject_symlink_components(path: Path) -> Path:
             raise MigrationError(f"cannot inspect path: {cursor}") from exc
         if stat.S_ISLNK(mode):
             raise UnsafeMigrationPathError(f"symlink path component is not allowed: {cursor}")
-        if cursor != absolute and not stat.S_ISDIR(mode):
+        if index < len(parts) - 1 and not stat.S_ISDIR(mode):
             raise UnsafeMigrationPathError(f"path ancestor is not a real directory: {cursor}")
-    return absolute
-
+    return cursor
 
 def _root(path: Path, *, exists: bool) -> Path:
     absolute = _reject_symlink_components(path)
@@ -288,7 +280,12 @@ def _safe_target(root: Path, target: Path) -> None:
             observed = target.lstat()
         except FileNotFoundError as exc:
             raise UnsafeMigrationPathError(f"destination target changed while checking links: {target}") from exc
-        if not stat.S_ISREG(observed.st_mode) or not os.path.samestat(original, observed):
+        if (
+            not stat.S_ISREG(observed.st_mode)
+            or not os.path.samestat(original, observed)
+            or observed.st_size != original.st_size
+            or observed.st_mtime_ns != original.st_mtime_ns
+        ):
             raise UnsafeMigrationPathError(f"destination target changed while checking links: {target}")
     if observed.st_nlink != 1:
         raise UnsafeMigrationPathError(f"hard-linked destination target: {target}")
@@ -428,13 +425,7 @@ def _planned_source_snapshot(
 
 
 def _publish_no_clobber(temporary: Path, target: Path) -> bool:
-    """Atomically publish *temporary* only when *target* is absent.
-
-    ``os.replace`` is intentionally not used: a target can appear after an
-    existence check and would otherwise be overwritten.  A same-filesystem
-    hard-link create is atomic and fails with ``FileExistsError`` on that
-    race.  The temporary name is removed after a successful publication.
-    """
+    """Publish the prepared copy only when the target is absent."""
 
     try:
         publish_new_file(temporary, target)

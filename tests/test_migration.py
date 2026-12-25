@@ -41,8 +41,8 @@ class MigrationTests(unittest.TestCase):
 
     def test_dry_run_then_copy_preserves_source_and_verifies(self):
         with tempfile.TemporaryDirectory() as root:
-            source = Path(root) / "source"
-            destination = Path(root) / "destination"
+            source = Path(root).resolve() / "source"
+            destination = Path(root).resolve() / "destination"
             source.mkdir()
             original = b'{"prompt_id":"prj_00000000000000000000000000000001:A1","revision":1}\n'
             (source / "prompt.json").write_bytes(original)
@@ -56,8 +56,8 @@ class MigrationTests(unittest.TestCase):
 
     def test_different_existing_target_is_reported_and_not_overwritten(self):
         with tempfile.TemporaryDirectory() as root:
-            source = Path(root) / "source"
-            destination = Path(root) / "destination"
+            source = Path(root).resolve() / "source"
+            destination = Path(root).resolve() / "destination"
             source.mkdir()
             destination.mkdir()
             (source / "payload.txt").write_text("source", encoding="utf-8")
@@ -70,7 +70,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_single_file_destination_preserves_explicit_rename(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source.txt"
             destination = root_path / "renamed.txt"
             source.write_bytes(b"source")
@@ -84,7 +84,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_symlink_component_is_rejected_without_following_escape(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source"
             outside = root_path / "outside"
             source.mkdir()
@@ -99,7 +99,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_apply_uses_exact_plan_without_recomputing(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source"
             destination = root_path / "destination"
             source.mkdir()
@@ -113,7 +113,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_source_mutation_after_plan_is_rejected_before_publication(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source"
             destination = root_path / "destination"
             source.mkdir()
@@ -128,7 +128,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_new_source_file_after_plan_is_rejected_before_publication(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source"
             destination = root_path / "destination"
             source.mkdir()
@@ -142,7 +142,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_race_collision_never_clobbers_competing_target(self):
         with tempfile.TemporaryDirectory() as root:
-            root_path = Path(root)
+            root_path = Path(root).resolve()
             source = root_path / "source"
             destination = root_path / "destination"
             source.mkdir()
@@ -166,7 +166,7 @@ class MigrationTests(unittest.TestCase):
         document = b'{"prompt_id":"prj_00000000000000000000000000000001:A1","revision":1}\n'
         for case in ("malformed-json", "duplicate-identity", "hardlinked-target", "source-symlink"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
-                root_path = Path(root)
+                root_path = Path(root).resolve()
                 source = root_path / "source"
                 destination = root_path / "destination"
                 source.mkdir()
@@ -189,7 +189,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_unreadable_source_directory_stops_the_plan(self):
         with tempfile.TemporaryDirectory() as root:
-            source = Path(root) / "source"
+            source = Path(root).resolve() / "source"
             (source / "locked").mkdir(parents=True)
             (source / "a.txt").write_bytes(b"a")
             (source / "locked" / "b.txt").write_bytes(b"b")
@@ -203,22 +203,22 @@ class MigrationTests(unittest.TestCase):
             # A mock keeps the check meaningful when the suite runs as root.
             with mock.patch.object(os, "scandir", side_effect=scandir):
                 with self.assertRaisesRegex(MigrationError, "cannot read source directory.*locked"):
-                    dry_run_import(source, Path(root) / "destination")
+                    dry_run_import(source, Path(root).resolve() / "destination")
 
     def test_destination_inside_source_is_rejected(self):
         with tempfile.TemporaryDirectory() as root:
-            source = Path(root) / "source"
+            source = Path(root).resolve() / "source"
             source.mkdir()
             (source / "a.txt").write_bytes(b"a")
             with self.assertRaises(UnsafeMigrationPathError):
                 dry_run_import(source, source / "out")
             self.assertEqual([item.name for item in source.iterdir()], ["a.txt"])
-            for accepted in (source, Path(root) / "source-copy"):
+            for accepted in (source, Path(root).resolve() / "source-copy"):
                 self.assertTrue(copy_then_verify(source, accepted).verified)
 
     def test_target_inside_source_is_rejected_when_planning_and_applying(self):
         with tempfile.TemporaryDirectory() as root:
-            destination = Path(root) / "project"
+            destination = Path(root).resolve() / "project"
             source = destination / "prompts"
             (source / "prompts").mkdir(parents=True)
             (source / "prompts" / "x.txt").write_bytes(b"x")
@@ -232,21 +232,21 @@ class MigrationTests(unittest.TestCase):
 
     def test_non_positive_revision_is_an_error_only_for_a_prompt(self):
         with tempfile.TemporaryDirectory() as root:
-            source = Path(root) / "source"
+            source = Path(root).resolve() / "source"
             source.mkdir()
             (source / "config.json").write_bytes(b'{"name":"config","revision":0}\n')
-            report = dry_run_import(source, Path(root) / "destination")
+            report = dry_run_import(source, Path(root).resolve() / "destination")
             self.assertTrue(report.ok)
             self.assertNotIn("revision", report.to_dict()["items"][0])
             (source / "prompt.json").write_bytes(b'{"prompt_id":"synthetic:A1","revision":0}\n')
-            report = dry_run_import(source, Path(root) / "destination")
+            report = dry_run_import(source, Path(root).resolve() / "destination")
             self.assertFalse(report.ok)
             self.assertEqual(report.collisions[0].error, "revision is not a positive integer")
 
     def test_concurrent_apply_link_window_is_not_a_hard_linked_target(self):
         with tempfile.TemporaryDirectory() as root:
-            source = Path(root) / "source"
-            destination = Path(root) / "destination"
+            source = Path(root).resolve() / "source"
+            destination = Path(root).resolve() / "destination"
             source.mkdir()
             (source / "a.txt").write_bytes(b"a")
             copy_then_verify(source, destination)
@@ -262,7 +262,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_ambiguous_absolute_path_is_refused_during_planning(self):
         with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / "source"
+            source = Path(directory).resolve() / "source"
             source.mkdir()
             (source / "sample.txt").write_bytes(b"sample")
             with self.assertRaises(UnsafeMigrationPathError):
@@ -270,7 +270,7 @@ class MigrationTests(unittest.TestCase):
 
     def test_destination_retry_requires_the_original_regular_file(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             target = root / "target"
             target.touch()
             linked = root / "linked"
@@ -293,12 +293,38 @@ class MigrationTests(unittest.TestCase):
 
     def test_empty_detected_identity_makes_plan_invalid(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             source = root / "source.json"
             source.write_bytes(b'{"prompt_id":"","revision":1}\n')
             report = dry_run_import(source, root / "destination.json")
             self.assertFalse(report.ok)
             self.assertIsNone(report.items[0].identity)
+
+    def test_destination_retry_rejects_a_same_inode_content_change(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "target"
+            target.write_bytes(b"sample")
+            (root / "linked").hardlink_to(target)
+            original = target.lstat()
+            real_lstat = Path.lstat
+            for changed in ("st_size", "st_mtime_ns"):
+                with self.subTest(changed=changed):
+                    observation = {name: getattr(original, name) for name in (
+                        "st_mode", "st_nlink", "st_ino", "st_dev", "st_size", "st_mtime_ns",
+                    )}
+                    observation["st_nlink"] = 1
+                    observation[changed] += 1
+                    sleep = mock.Mock()
+
+                    def observed(path):
+                        return SimpleNamespace(**observation) if path == target and sleep.called else real_lstat(path)
+
+                    with mock.patch.object(migration.time, "sleep", sleep), mock.patch.object(Path, "lstat", observed):
+                        with self.assertRaisesRegex(UnsafeMigrationPathError, "changed"):
+                            migration._safe_target(root, target)
 
 
 if __name__ == "__main__":

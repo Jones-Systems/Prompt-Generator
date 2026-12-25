@@ -96,6 +96,54 @@ class RenderingTests(unittest.TestCase):
 
 
 class PathTests(unittest.TestCase):
+    def test_new_output_uses_native_no_replace_rename_if_links_are_unsupported(self):
+        import errno
+        import os
+        from unittest import mock
+
+        from prompt_generator import integrity
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory).resolve() / "output"
+            link = os.link
+
+            def publish(source, destination):
+                link(source, destination)
+                source.unlink()
+                return True
+
+            with (
+                mock.patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported link")),
+                mock.patch.object(integrity, "_rename_noreplace", side_effect=publish) as rename,
+            ):
+                integrity.atomic_write_bytes(target, b"sample")
+            rename.assert_called_once()
+            self.assertEqual(target.read_bytes(), b"sample")
+
+    def test_exclusive_creation_never_replaces_a_competing_file(self):
+        import errno
+        import os
+        from unittest import mock
+
+        from prompt_generator import integrity
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            with (
+                mock.patch.object(os, "link", side_effect=OSError(errno.EPERM, "unsupported link")),
+                mock.patch.object(integrity, "_rename_noreplace", return_value=False),
+            ):
+                target = root / "output"
+                integrity.atomic_write_bytes(target, b"sample", mode=0o640)
+                self.assertEqual(target.read_bytes(), b"sample")
+                self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+                temporary = root / "prepared"
+                temporary.write_bytes(b"other")
+                with self.assertRaises(FileExistsError):
+                    integrity.publish_new_file(temporary, target)
+            self.assertEqual(target.read_bytes(), b"sample")
+            self.assertEqual(list(root.iterdir()), [target])
+
     def test_traversal_and_ambiguous_components_are_rejected(self):
         with self.assertRaises(PathSafetyError):
             safe_relative_path("../outside")
@@ -263,8 +311,8 @@ class SnapshotTests(unittest.TestCase):
 
     def test_release_keeps_a_lock_taken_by_someone_else(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "lock"
-            for release in (generation._GenerationLock(path), _dispatch_ledger_lock(str(path.with_suffix("")))):
+            path = Path(directory).resolve() / "lock"
+            for release in (generation._GenerationLock(path), _dispatch_ledger_lock(path.with_suffix(""))):
                 with self.subTest(release=type(release).__name__):
                     with release:
                         held, = Path(directory).iterdir()
