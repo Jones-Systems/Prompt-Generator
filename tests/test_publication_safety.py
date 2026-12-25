@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 
-ROOT = Path(__file__).parents[1]
+ROOT = Path(__file__).parents[1].resolve()
 FORBIDDEN_MARKERS = ("Personal-Info", "personal-info", "BEGIN PRIVATE KEY", "Authorization: Bearer")
 CREDENTIAL_RE = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY|Authorization: Bearer")
 CREDENTIAL_DIRECTORIES = (".github", "docs", "examples", "schemas", "src", "templates", "tests")
@@ -84,7 +84,7 @@ class PublicationSafetyTests(unittest.TestCase):
             self.assertTrue(found, msg=name)
             paths.extend(found)
         for path in paths:
-            if path != Path(__file__) and CREDENTIAL_RE.search(_scan_bytes(path)):
+            if path != ROOT / "tests" / Path(__file__).name and CREDENTIAL_RE.search(_scan_bytes(path)):
                 self.fail(f"{path}: credential marker")
 
     def test_ci_is_public_read_only_and_pinned(self) -> None:
@@ -116,7 +116,7 @@ class PublicationSafetyTests(unittest.TestCase):
 
     def test_workflow_scan_recognizes_quoted_keys_and_ignores_step_text(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             path = root / ".github/workflows/example.yml"
             path.parent.mkdir(parents=True)
             header = "permissions:\n  contents: read\njobs:\n  test:\n    steps:\n"
@@ -131,7 +131,7 @@ class PublicationSafetyTests(unittest.TestCase):
 
     def test_publication_failure_reports_only_path_and_category(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             (root / "docs").mkdir()
             for relative in ("docs/security.md", "docs/migration.md", "pyproject.toml"):
                 (root / relative).touch()
@@ -145,7 +145,7 @@ class PublicationSafetyTests(unittest.TestCase):
 
     def test_workflow_scan_refuses_links(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             path = root / ".github/workflows/example.yml"
             path.parent.mkdir(parents=True)
             workflow = root / "workflow.yml"
