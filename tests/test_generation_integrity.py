@@ -181,9 +181,9 @@ class PathTests(unittest.TestCase):
     def test_linked_output_targets_are_never_replaced(self):
         for link in (Path.symlink_to, Path.hardlink_to):
             with self.subTest(link=link.__name__), tempfile.TemporaryDirectory() as directory:
-                original = Path(directory) / "original"
+                original = Path(directory).resolve() / "original"
                 original.write_bytes(b"original")
-                target = Path(directory) / "target"
+                target = Path(directory).resolve() / "target"
                 link(target, original)
                 with self.assertRaises(PathSafetyError):
                     atomic_write_bytes(target, b"replaced", replace=True)
@@ -191,12 +191,12 @@ class PathTests(unittest.TestCase):
 
     def test_interrupted_write_leaves_no_temporary(self):
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "target"
+            target = Path(directory).resolve() / "target"
             target.write_bytes(b"original")
             with mock.patch.object(os, "fsync", side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
                     atomic_write_bytes(target, b"replaced", replace=True)
-            self.assertEqual([item.name for item in Path(directory).iterdir()], ["target"])
+            self.assertEqual([item.name for item in Path(directory).resolve().iterdir()], ["target"])
             self.assertEqual(target.read_bytes(), b"original")
 
     def test_published_write_succeeds_when_the_directory_cannot_be_opened(self):
@@ -209,10 +209,10 @@ class PathTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch.object(os, "open", side_effect=no_directory):
-                atomic_write_bytes(Path(directory) / "target", b"written")
-                store = GenerationStore(Path(directory) / "generated")
+                atomic_write_bytes(Path(directory).resolve() / "target", b"written")
+                store = GenerationStore(Path(directory).resolve() / "generated")
                 result = store.publish(PromptCatalog([prompt()]))
-            self.assertEqual((Path(directory) / "target").read_bytes(), b"written")
+            self.assertEqual((Path(directory).resolve() / "target").read_bytes(), b"written")
             self.assertEqual(store.read_current().generation_id, result.generation_id)
 
     def test_directory_flush_propagates_io_errors(self):
@@ -223,7 +223,7 @@ class PathTests(unittest.TestCase):
 
     def test_new_output_propagates_a_no_clobber_conflict(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             with mock.patch.object(os, "link", side_effect=FileExistsError(errno.EEXIST, "name already in use")):
                 with self.assertRaises(FileExistsError):
                     atomic_write_bytes(root / "output", b"sample")
@@ -231,7 +231,7 @@ class PathTests(unittest.TestCase):
 
     def test_replacement_rechecks_metadata_after_writing_the_temporary(self):
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "output"
+            target = Path(directory).resolve() / "output"
             target.write_bytes(b"original")
             prior = target.stat()
             real_fsync = os.fsync
@@ -244,11 +244,11 @@ class PathTests(unittest.TestCase):
                 with self.assertRaisesRegex(IntegrityError, "output changed"):
                     atomic_write_bytes(target, b"replacement", replace=True, expected=b"original")
             self.assertEqual(target.read_bytes(), b"original")
-            self.assertEqual(list(Path(directory).iterdir()), [target])
+            self.assertEqual(list(Path(directory).resolve().iterdir()), [target])
 
     def test_atomic_output_accepts_platforms_without_optional_open_flags(self):
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "output"
+            target = Path(directory).resolve() / "output"
             with mock.patch.dict(os.__dict__):
                 os.__dict__.pop("O_NOFOLLOW", None)
                 os.__dict__.pop("O_DIRECTORY", None)
@@ -258,7 +258,7 @@ class PathTests(unittest.TestCase):
 
     def test_symlink_escape_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             outside = root / "outside"
             outside.mkdir()
             (root / "link").symlink_to(outside, target_is_directory=True)
@@ -338,7 +338,7 @@ class SnapshotTests(unittest.TestCase):
             for release in (generation._GenerationLock(path), _dispatch_ledger_lock(path.with_suffix(""))):
                 with self.subTest(release=type(release).__name__):
                     with release:
-                        held, = Path(directory).iterdir()
+                        held, = Path(directory).resolve().iterdir()
                         held.unlink()
                         held.write_bytes(b"another holder")
                     self.assertEqual(held.read_bytes(), b"another holder")
@@ -346,7 +346,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_first_use_tolerates_a_concurrent_creator(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "generated"
+            root = Path(directory).resolve() / "generated"
             real_mkdir = Path.mkdir
 
             def raced(path, *args, **kwargs):
