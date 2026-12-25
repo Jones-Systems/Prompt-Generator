@@ -105,19 +105,25 @@ class CanonicalContractTests(unittest.TestCase):
             canonical_json_bytes(value)
 
     def test_json_validation_memory_tracks_input_size(self):
-        import tracemalloc
+        import subprocess
+        import sys
 
-        document = {}
-        for _ in range(160):
-            document = {"k" * 2048: document}
-        raw = json.dumps(document).encode("utf-8")
-        tracemalloc.start()
-        try:
-            parse_json_bytes(raw)
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-        self.assertLess(peak, 10 * len(raw))
+        subprocess.run([sys.executable, "-BW", "error", "-c", """
+import json
+import tracemalloc
+from prompt_generator.contracts import parse_json_bytes
+
+document = {}
+for _ in range(160):
+    document = {"k" * 2048: document}
+raw = json.dumps(document).encode("utf-8")
+tracemalloc.start()
+baseline, _ = tracemalloc.get_traced_memory()
+tracemalloc.reset_peak()
+parse_json_bytes(raw)
+_, peak = tracemalloc.get_traced_memory()
+assert peak - baseline < 10 * len(raw), (peak - baseline, len(raw))
+"""], check=True)
 
     def test_field_names_in_contract_errors_are_printable_and_bounded(self):
         field = "extra\n" + "c" * 1000

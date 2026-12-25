@@ -291,6 +291,57 @@ class CLIE2ETests(unittest.TestCase):
                     })
                     self.assertNotIn(document["project_request"]["workspace_handle"], output)
 
+    def test_argument_errors_escape_control_characters(self) -> None:
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as caught:
+            main(["validate", "sample.json", "--sample\n\x1b"])
+        self.assertEqual(caught.exception.code, 2)
+        message = errors.getvalue().splitlines()[-1]
+        self.assertIn(r"--sample\n\x1b", message)
+        self.assertTrue(message.isprintable())
+
+    def test_invalid_mode_selectors_are_not_echoed(self) -> None:
+        document = load_mode_template(LEVEL_3)
+        handle = document["project_request"]["workspace_handle"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mode.json"
+            for value in (handle, {"value": handle}):
+                with self.subTest(selector_type=type(value).__name__):
+                    path.write_bytes(canonical_json_bytes({**document, "mode": value}))
+                    status, output, error = self.invoke("validate", str(path))
+                    self.assertEqual((status, output), (2, ""))
+                    self.assertIn("unsupported mode", error)
+                    self.assertNotIn(handle, error)
+
+    def test_plan_rewrite_refuses_access_control_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.txt"
+            source.write_text("synthetic input\n", encoding="utf-8")
+            plan = root / "plan.json"
+            plan.touch()
+            with mock.patch("prompt_generator.cli.os.listxattr", return_value=["system.posix_acl_access"], create=True):
+                status, output, error = self.invoke("import", str(source), str(root / "destination"), "--plan", str(plan))
+            self.assertEqual((status, output), (2, ""))
+            self.assertIn("access control", error)
+            self.assertEqual(plan.read_bytes(), b"")
+
+    def test_plan_output_requires_real_ancestor_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.txt"
+            source.write_text("synthetic input\n", encoding="utf-8")
+            real = root / "real"
+            real.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(real, target_is_directory=True)
+            status, output, error = self.invoke(
+                "import", str(source), str(root / "destination"), "--plan", str(alias / "nested" / "plan.json"),
+            )
+            self.assertEqual((status, output), (2, ""))
+            self.assertIn("symlink", error)
+            self.assertEqual(list(real.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

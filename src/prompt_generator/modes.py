@@ -537,8 +537,8 @@ def validate_mode(value: Any, mode: str | None = None, *, previous_workspace_han
 
     document = _require_mapping(value, "mode document")
     selected = mode if mode is not None else document.get("mode")
-    if selected not in SUPPORTED_MODES:
-        raise UnsupportedModeError(f"unsupported mode: {selected!r}")
+    if not isinstance(selected, str) or selected not in SUPPORTED_MODES:
+        raise UnsupportedModeError("unsupported mode")
     if document.get("mode") != selected:
         raise ModeValidationError("selected mode does not match document mode")
     if selected == LEVEL_1:

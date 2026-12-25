@@ -33,6 +33,7 @@ from .migration import (
     MigrationItem,
     MigrationProvenance,
     MigrationReport,
+    _reject_symlink_components,
     copy_then_verify,
     dry_run_import,
 )
@@ -42,6 +43,11 @@ from .reviews import ReviewLedger
 
 class CLIError(ValueError):
     """Raised for a bounded command-line input or output error."""
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.exit(2, f"{self.prog}: error: {_diagnostic_text(message, limit=512)}\n")
 
 
 _JSON_KINDS = {
@@ -124,17 +130,37 @@ def _read_json(path: str) -> Any:
         raise CLIError(f"input is not canonical JSON: {path}: {exc}") from exc
 
 
+def _output_mode(path: Path) -> int:
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return 0o600
+    list_attributes = getattr(os, "listxattr", None)
+    if list_attributes is None:
+        raise CLIError("cannot check access control before rewriting output")
+    for candidate in (path, path.parent):
+        try:
+            attributes = list_attributes(candidate, follow_symlinks=False)
+        except OSError as exc:
+            raise CLIError("cannot check access control before rewriting output") from exc
+        if any("acl" in attribute.casefold() for attribute in attributes):
+            raise CLIError("cannot preserve access control when rewriting output")
+    return stat.S_IMODE(metadata.st_mode)
+
+
 def _write_bytes(path: str, data: bytes, *, expected: bytes | None | object = _UNSET) -> None:
     if path == "-":
         raise CLIError("a local output path is required; refusing to write binary data to stdout")
-    target = Path(path)
+    target = _reject_symlink_components(Path(path))
     if target.is_symlink():
         raise CLIError(f"output is a symlink: {path}")
+    output_mode = _output_mode(target)
     parent = target.parent
     if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
         raise CLIError(f"output parent is not a real directory: {parent}")
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
+    options = {"replace": target.exists(), "mode": 0o644}
     if expected is not _UNSET:
         if target.is_symlink():
             raise CLIError(f"output is a symlink: {path}")
@@ -142,12 +168,8 @@ def _write_bytes(path: str, data: bytes, *, expected: bytes | None | object = _U
         if current != expected:
             raise CLIError(f"output changed during dispatch operation: {path}")
     try:
-        try:
-            mode = stat.S_IMODE(target.lstat().st_mode)
-        except FileNotFoundError:
-            atomic_write_bytes(target, data, mode=0o600)
-        else:
-            atomic_write_bytes(target, data, replace=True, mode=mode)
+        options["mode"] = output_mode
+        atomic_write_bytes(target, data, **options)
     except OSError as exc:
         raise CLIError(f"cannot write output: {path}") from exc
 
@@ -411,8 +433,8 @@ def _validate_value(raw: bytes, kind: str | None, *, source_name: str = "input")
     except ContractError as exc:
         raise CLIError(f"input is not canonical JSON: {exc}") from exc
     resolved_kind = kind or (value.get("kind") if isinstance(value, Mapping) else None)
-    if resolved_kind not in _JSON_KINDS:
-        raise CLIError(f"unsupported or missing contract kind: {resolved_kind!r}")
+    if not isinstance(resolved_kind, str) or resolved_kind not in _JSON_KINDS:
+        raise CLIError("unsupported or missing contract kind")
     try:
         if resolved_kind == "catalog":
             value = PromptCatalog.from_dict(value).to_dict()
@@ -649,7 +671,7 @@ def _run_recovery(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="prompt-generator", description="Deterministic public-safe prompt catalog tooling")
+    parser = _ArgumentParser(prog="prompt-generator", description="Deterministic public-safe prompt catalog tooling")
     sub = parser.add_subparsers(dest="command", required=True)
 
     validate = sub.add_parser("validate", help="validate one canonical contract or generated Markdown document")
