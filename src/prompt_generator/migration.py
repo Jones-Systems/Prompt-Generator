@@ -18,8 +18,8 @@ import tempfile
 import time
 from typing import Any, Iterable, Mapping
 
+from . import integrity
 from .contracts import canonical_json_bytes, parse_json_bytes
-from .integrity import fsync_directory, publish_new_file
 
 
 class MigrationError(ValueError):
@@ -428,10 +428,11 @@ def _publish_no_clobber(temporary: Path, target: Path) -> bool:
     """Publish the prepared copy only when the target is absent."""
 
     try:
-        publish_new_file(temporary, target)
+        if not integrity.publish_new_file(temporary, target):
+            raise MigrationError("destination does not support publication without replacement")
     except FileExistsError:
         return False
-    fsync_directory(target.parent)
+    integrity.fsync_directory(target.parent)
     return True
 
 
@@ -495,6 +496,7 @@ def copy_then_verify(
             continue
         fd, temporary = tempfile.mkstemp(prefix=".migration-", dir=target.parent)
         temp_path = Path(temporary)
+        temp_info = os.fstat(fd)
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(source_bytes)
@@ -512,8 +514,7 @@ def copy_then_verify(
                 raise MigrationError(f"destination verification failed: {target}")
             copied.append(MigrationItem(**{**item.__dict__, "action": "copied"}))
         finally:
-            if temp_path.exists():
-                temp_path.unlink()
+            integrity.discard_temporary_file(temp_path, temp_info)
     return MigrationReport(
         report.source_root, report.destination_root, False, tuple(copied), (),
         report.provenance, True, True,

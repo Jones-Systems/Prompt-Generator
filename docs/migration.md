@@ -18,11 +18,9 @@ status, and optional provenance. The report itself is canonical JSON. Applying
 recomputes the plan and, when `--plan` is supplied, requires byte-for-byte
 equality with the saved plan before writing. Each new target is prepared in
 the destination directory, verified by digest, and published without replacing
-an existing name. Publication uses a hard link or an exclusive rename when
-supported. Otherwise it copies from a private staging directory into a newly
-claimed file. This last method can expose the file before the copy completes.
-An existing different target is a collision and is never overwritten; an
-existing equal target is idempotently unchanged. One
+an existing name. The destination must support hard links or an exclusive
+rename. An existing different target is a collision; an existing equal target
+is idempotently unchanged. One
 collision or error stops the whole apply before anything is written.
 
 `--dry-run --plan` writes only to a new path, an empty file, or an earlier

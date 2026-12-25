@@ -25,9 +25,11 @@ from .integrity import (
     payload_and_file_integrity,
     release_lock_file,
     sha256_digest,
+    discard_temporary_file,
 )
 from .paths import (
     PathSafetyError,
+    assert_directory_ancestors,
     assert_regular_output,
     assert_root_directory,
     rooted_path,
@@ -307,6 +309,7 @@ class _GenerationLock:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         flags |= getattr(os, "O_NOFOLLOW", 0)
         try:
+            assert_directory_ancestors(self.path)
             self.fd = os.open(self.path, flags, 0o600)
         except FileExistsError as exc:
             raise GenerationBusy(f"generation lock already exists: {self.path}") from exc
@@ -349,6 +352,7 @@ class GenerationStore:
         self.root = assert_root_directory(self.root)
         self.generations = self.root / GENERATIONS_DIRNAME
         if not self.generations.exists() and not self.generations.is_symlink():
+            assert_directory_ancestors(self.generations)
             self.generations.mkdir(mode=0o755, exist_ok=True)
         if self.generations.is_symlink() or not self.generations.is_dir():
             raise PathSafetyError(".generations must be a real directory")
@@ -468,16 +472,19 @@ class GenerationStore:
                 if temporary.exists() or temporary.is_symlink():
                     raise SnapshotError("temporary generation path collision")
                 try:
+                    assert_directory_ancestors(temporary)
                     temporary.mkdir(mode=0o755)
                     (temporary / "prompts").mkdir(mode=0o755)
                     for relative, data in output_bytes.items():
                         target = temporary / relative
+                        assert_directory_ancestors(target)
                         target.parent.mkdir(parents=True, exist_ok=True)
                         atomic_write_bytes(target, data, replace=False, mode=0o444)
                     atomic_write_bytes(temporary / "manifest.json", canonical_json_bytes(manifest), mode=0o444)
                     atomic_write_bytes(temporary / "index.json", canonical_json_bytes(index), mode=0o444)
                     self._validate_snapshot(temporary, expected_generation_id=generation_id)
                     self._freeze_snapshot(temporary)
+                    assert_directory_ancestors(snapshot)
                     os.replace(temporary, snapshot)
                     temporary = None  # type: ignore[assignment]
                     fsync_directory(self.generations)
@@ -513,16 +520,16 @@ class GenerationStore:
                 self._validate_snapshot(self.generations / old_id, expected_generation_id=old_id)
             assert_regular_output(self.current_path, allow_existing=True)
         temporary = self.root / f".{CURRENT_FILENAME}.tmp-{secrets.token_hex(8)}"
+        temporary_info = None
         try:
             atomic_write_bytes(temporary, (generation_id + "\n").encode("ascii"), mode=0o444)
+            temporary_info = temporary.lstat()
+            assert_directory_ancestors(self.current_path)
             os.replace(temporary, self.current_path)
             fsync_directory(self.root)
         finally:
-            if temporary.exists():
-                try:
-                    temporary.unlink()
-                except FileNotFoundError:
-                    pass
+            if temporary_info is not None:
+                discard_temporary_file(temporary, temporary_info)
 
     def _read_current_id(self) -> str:
         if not self.current_path.exists() or self.current_path.is_symlink():

@@ -327,5 +327,23 @@ class MigrationTests(unittest.TestCase):
                             migration._safe_target(root, target)
 
 
+    def test_apply_refuses_when_no_no_replace_method_is_supported(self):
+        from prompt_generator import integrity
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "source.txt"
+            source.write_bytes(b"sample")
+            target = root / "destination.txt"
+            with (
+                mock.patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "unsupported link")),
+                mock.patch.object(integrity, "_rename_noreplace", return_value=False),
+                self.assertRaisesRegex(MigrationError, "without replacement"),
+            ):
+                copy_then_verify(source, target)
+            self.assertEqual(list(root.iterdir()), [source])
+            self.assertEqual(source.read_bytes(), b"sample")
+
+
 if __name__ == "__main__":
     unittest.main()

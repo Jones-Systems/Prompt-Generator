@@ -96,6 +96,32 @@ class RenderingTests(unittest.TestCase):
 
 
 class PathTests(unittest.TestCase):
+    def test_atomic_write_rechecks_ancestors_after_staging(self):
+        import os
+        import stat
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from prompt_generator.integrity import atomic_write_bytes
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            parent = root / "output"
+            parent.mkdir()
+            target = parent / "sample"
+            lstat = Path.lstat
+            with mock.patch.object(os, "fsync", wraps=os.fsync) as flush:
+                def observed(path):
+                    if path == parent and flush.called:
+                        return SimpleNamespace(st_mode=stat.S_IFLNK)
+                    return lstat(path)
+
+                with mock.patch.object(Path, "lstat", observed):
+                    with self.assertRaisesRegex(PathSafetyError, "not a real directory"):
+                        atomic_write_bytes(target, b"sample")
+            self.assertFalse(target.exists())
+            self.assertEqual(list(parent.iterdir()), [])
+
     def test_new_output_uses_native_no_replace_rename_if_links_are_unsupported(self):
         import errno
         import os
@@ -120,7 +146,7 @@ class PathTests(unittest.TestCase):
             rename.assert_called_once()
             self.assertEqual(target.read_bytes(), b"sample")
 
-    def test_exclusive_creation_never_replaces_a_competing_file(self):
+    def test_atomic_write_falls_back_to_replace_and_cleans_up_failed_temporary(self):
         import errno
         import os
         from unittest import mock
@@ -134,14 +160,11 @@ class PathTests(unittest.TestCase):
                 mock.patch.object(integrity, "_rename_noreplace", return_value=False),
             ):
                 target = root / "output"
-                integrity.atomic_write_bytes(target, b"sample", mode=0o640)
+                integrity.atomic_write_bytes(target, b"sample")
                 self.assertEqual(target.read_bytes(), b"sample")
-                self.assertEqual(target.stat().st_mode & 0o777, 0o640)
-                temporary = root / "prepared"
-                temporary.write_bytes(b"other")
-                with self.assertRaises(FileExistsError):
-                    integrity.publish_new_file(temporary, target)
-            self.assertEqual(target.read_bytes(), b"sample")
+                with mock.patch.object(os, "replace", side_effect=OSError(errno.EIO, "publication failure")):
+                    with self.assertRaises(OSError):
+                        integrity.atomic_write_bytes(root / "failed", b"sample")
             self.assertEqual(list(root.iterdir()), [target])
 
     def test_traversal_and_ambiguous_components_are_rejected(self):
