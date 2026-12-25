@@ -7,6 +7,30 @@ reached a verdict. Do not merge it as it is.**
 This repository is public, so items that do not belong in a public branch are not mentioned here. They were reported
 to the owner directly.
 
+## Second pause (2026-12-25)
+
+Work resumed for a few minutes and was paused again on the owner's instruction. Where this section and the rest of the
+file differ, this section is right. `main` was still `2d4b9f2`, with no open pull requests.
+
+Changed since the first pause, each with a test; 114 tests passed with warnings as errors before this pause:
+- R2-1 is fixed: `validate_catalog` now checks the copy it returns. The new test fails with the old order.
+- `import --plan` replaces only an empty file or an earlier plan, no longer the report of a finished import.
+- The publication test now requires a top-level `permissions:` block in every workflow, refuses every form of the
+  `secrets` context, and accepts container images pinned by digest.
+
+Open questions now answered: a null `required_participants` is still refused, as on `main`; the only caller of
+`_payload_from_template` validates its result; the public schema has always required `delivery`.
+
+Checked: 6,000 random catalogs gave the same accept or reject decision, digest and lookups on `main` and with the contract
+changes. Only the error text for a malformed catalog alias differs, because that check now runs first.
+
+Half done: all nine sub-agents had restarted on the tasks listed below and were stopped after about two minutes. None
+had updated its report, so there is no new finding and still no review verdict. The mutation run had started again from
+zero and reached 151 results, not yet looked at. The three planned branches were rebuilt from `main` with these changes,
+locally only; the commits on this branch hold the same content.
+
+Next steps are unchanged, except that step 3 now covers only the questions still open.
+
 ## Where things stand
 
 | Step | State |

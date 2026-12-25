@@ -613,7 +613,7 @@ def _is_replaceable_plan(data: bytes) -> bool:
         value = parse_json_bytes(data)
     except ContractError:
         return False
-    return isinstance(value, Mapping) and value.get("kind") == "migration-report"
+    return isinstance(value, Mapping) and value.get("kind") == "migration-report" and value.get("dry_run") is True
 
 
 def _run_migration(args: argparse.Namespace) -> int:

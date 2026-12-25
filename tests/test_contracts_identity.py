@@ -1,3 +1,4 @@
+from enum import StrEnum
 import unittest
 import hashlib
 import json
@@ -271,6 +272,11 @@ class CatalogTests(unittest.TestCase):
         with mock.patch.object(catalog_module, "validate_contract", wraps=catalog_module.validate_contract) as validate:
             self.assertEqual(validate_catalog(document), document)
         self.assertEqual([call.args[1] for call in validate.call_args_list], ["catalog"])
+        Key = StrEnum("Key", {"title": "title"})
+        Key.__str__ = lambda self: "renamed"
+        renamed = {Key.title if key == "title" else key: value for key, value in document["prompts"][0].items()}
+        with self.assertRaisesRegex(SchemaValidationError, "missing required field 'title'"):
+            validate_catalog({**document, "prompts": [renamed]})
         mismatched = {**document, "prompts": [{**document["prompts"][0], "local_id": "B1"}]}
         with self.assertRaisesRegex(CatalogError, "local_id must match"):
             validate_catalog(mismatched)

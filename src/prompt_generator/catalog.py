@@ -77,8 +77,8 @@ def validate_prompt(document: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def validate_catalog(document: Mapping[str, Any]) -> dict[str, Any]:
-    validate_contract(document, "catalog")
     result = _copy_json(document)
+    validate_contract(result, "catalog")
     seen: set[tuple[str, int]] = set()
     prompt_ids: set[str] = set()
     aliases: dict[str, str] = {}

@@ -319,6 +319,7 @@ class CLIE2ETests(unittest.TestCase):
                 destination / "a.txt": b"destination",
                 root_path / "notes.txt": b"notes",
                 root_path / "ledger.json": b'{"kind":"dispatch-ledger"}\n',
+                root_path / "applied.json": b'{"dry_run":false,"kind":"migration-report"}\n',
             }
             for path, data in kept.items():
                 path.write_bytes(data)

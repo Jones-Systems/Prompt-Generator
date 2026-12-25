@@ -64,10 +64,11 @@ class PublicationSafetyTests(unittest.TestCase):
     def test_every_workflow_is_read_only_pinned_and_free_of_secrets(self) -> None:
         for path in ROOT.joinpath(".github/workflows").glob("*.y*ml"):
             text = path.read_text(encoding="utf-8")
+            self.assertRegex(text, r"(?m)^permissions:", msg=str(path))
             self.assertNotRegex(text, WRITE_PERMISSION_RE, msg=str(path))
-            self.assertNotIn("secrets.", text, msg=str(path))
+            self.assertNotRegex(text, r"\bsecrets\s*[.:\[]", msg=str(path))
             for reference in ACTION_RE.findall(text):
-                self.assertRegex(reference, r"^\./|@[0-9a-f]{40}$", msg=str(path))
+                self.assertRegex(reference, r"^\./|@[0-9a-f]{40}$|^docker://.+@sha256:[0-9a-f]{64}$", msg=str(path))
 
 
 if __name__ == "__main__":
