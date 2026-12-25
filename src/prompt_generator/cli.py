@@ -28,7 +28,7 @@ from .contracts import (
 )
 from .dispatch import DispatchLedger, DispatchRecord, DispatchRequest
 from .generation import GenerationStore, parse_prompt_markdown
-from .integrity import atomic_write_bytes, sha256_digest
+from .integrity import atomic_write_bytes, release_lock_file, sha256_digest
 from .identity import validate_prompt_id
 from .migration import (
     MigrationItem,
@@ -85,8 +85,6 @@ def _dispatch_ledger_lock(target: Path):
     """Serialize one complete dispatch ledger load/check/write operation."""
 
     parent = target.parent
-    if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
-        raise CLIError(f"dispatch ledger parent is not a real directory: {parent}")
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.with_name(target.name + ".lock")
@@ -97,7 +95,7 @@ def _dispatch_ledger_lock(target: Path):
     try:
         fd = os.open(lock_path, flags, 0o600)
     except FileExistsError as exc:
-        raise CLIError(f"dispatch ledger is busy: {target}") from exc
+        raise CLIError(f"dispatch ledger is busy: {target} (lock file: {lock_path})") from exc
     except OSError as exc:
         raise CLIError(f"cannot lock dispatch ledger: {target}") from exc
     try:
@@ -105,11 +103,9 @@ def _dispatch_ledger_lock(target: Path):
         os.fsync(fd)
         yield
     finally:
-        os.close(fd)
-        try:
-            lock_path.unlink()
-        except FileNotFoundError:
-            pass
+        release_lock_file(fd, lock_path)
+
+
 
 def _bind_path(path: str) -> Path:
     return _reject_symlink_components(Path(path))
@@ -134,6 +130,34 @@ def _read_json(path: str) -> Any:
         raise CLIError(f"input is not canonical JSON: {path}: {exc}") from exc
 
 
+def _write_bytes(target: Path, data: bytes, *, expected: bytes | None | object = _UNSET) -> None:
+    options: dict[str, Any] = {"mode": 0o644}
+    if target.is_symlink():
+        raise CLIError(f"output is a symlink: {target}")
+    parent = target.parent
+    options["mode"] = _output_mode(target)
+    if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
+        raise CLIError(f"output parent is not a real directory: {parent}")
+    if not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True)
+    options["replace"] = target.exists()
+    if expected is not _UNSET:
+        options["replace"] = expected is not None
+        options["expected"] = expected
+    try:
+        atomic_write_bytes(target, data, **options)
+    except OSError as exc:
+        raise CLIError(f"cannot write output: {target}") from exc
+
+
+def _emit(value: Any) -> None:
+    sys.stdout.buffer.write(canonical_json_bytes(value))
+
+
+def _digest(value: Any) -> str:
+    return sha256_digest(canonical_json_bytes(value))
+
+
 def _output_mode(path: Path) -> int:
     try:
         metadata = path.lstat()
@@ -154,37 +178,6 @@ def _output_mode(path: Path) -> int:
         if not protected.isdisjoint(attributes):
             raise CLIError("cannot preserve access control when rewriting output")
     return mode
-
-
-def _write_bytes(target: Path, data: bytes, *, expected: bytes | None | object = _UNSET) -> None:
-    options: dict[str, Any] = {"mode": 0o644}
-    if target.is_symlink():
-        raise CLIError(f"output is a symlink: {target}")
-    options["mode"] = _output_mode(target)
-    parent = target.parent
-    if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
-        raise CLIError(f"output parent is not a real directory: {parent}")
-    if not parent.exists():
-        parent.mkdir(parents=True, exist_ok=True)
-    options["replace"] = target.exists()
-    if expected is not _UNSET:
-        if target.is_symlink():
-            raise CLIError(f"output is a symlink: {target}")
-        current = target.read_bytes() if target.exists() else None
-        if current != expected:
-            raise CLIError(f"output changed during dispatch operation: {target}")
-    try:
-        atomic_write_bytes(target, data, **options)
-    except OSError as exc:
-        raise CLIError(f"cannot write output: {target}") from exc
-
-
-def _emit(value: Any) -> None:
-    sys.stdout.buffer.write(canonical_json_bytes(value))
-
-
-def _digest(value: Any) -> str:
-    return sha256_digest(canonical_json_bytes(value))
 
 
 def _strict_mapping(value: Any, *, name: str, required: set[str], allowed: set[str]) -> Mapping[str, Any]:
@@ -497,7 +490,8 @@ def _run_validate(args: argparse.Namespace) -> int:
 
 def _run_generate(args: argparse.Namespace) -> int:
     root = _bind_path(_resolve_option(args.output, args.root_option, name="output"))
-    result = GenerationStore(root).publish(_load_catalog(args.catalog))
+    catalog = _load_catalog(args.catalog)
+    result = GenerationStore(root).publish(catalog)
     _emit({
         "generation_id": result.generation_id,
         "generation_digest": result.generation_digest,
@@ -622,6 +616,18 @@ def _load_provenance(path: str | None) -> MigrationProvenance | None:
     return _migration_provenance_from_value(value)
 
 
+def _is_replaceable_plan(data: bytes) -> bool:
+    """Allow a new plan to replace only an empty file or an earlier plan."""
+
+    if not data:
+        return True
+    try:
+        value = _validate_migration_report(parse_json_bytes(data, canonical=True))
+    except (CLIError, ContractError, RecursionError, TypeError):
+        return False
+    return value["dry_run"] and value["source_preserved"] and not value["verified"]
+
+
 def _run_migration(args: argparse.Namespace) -> int:
     if args.apply and args.dry_run:
         raise CLIError("--apply and --dry-run are mutually exclusive")
@@ -643,7 +649,15 @@ def _run_migration(args: argparse.Namespace) -> int:
             raise CLIError("migration plan must be outside the source")
         if plan_path.exists() and any(plan_path.samefile(item.source) for item in plan.items):
             raise CLIError("migration plan must not alias a source file")
-        _write_bytes(plan_path, plan_bytes)
+        targets = (Path(item.target) for item in plan.items)
+        if plan_path == Path(plan.destination_root) or any(
+            target.is_relative_to(plan_path) or plan_path.is_relative_to(target) for target in targets
+        ):
+            raise CLIError("migration plan must not take the path of a destination file")
+        previous = _read_bytes(plan_path) if plan_path.exists() else None
+        if previous is not None and not _is_replaceable_plan(previous):
+            raise CLIError("migration plan would replace a file that is not a migration plan")
+        _write_bytes(plan_path, plan_bytes, expected=previous)
     if args.apply:
         if plan_path is not None:
             supplied = _read_bytes(plan_path)

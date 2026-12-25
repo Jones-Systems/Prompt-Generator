@@ -115,6 +115,86 @@ class CLIE2ETests(unittest.TestCase):
                     result = canonical_json_loads(output)
                     self.assertEqual(result["document"], ledger.to_dict())
 
+    def test_plan_refuses_symlink_before_parent_segment(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "source"
+            nested = source / "nested"
+            nested.mkdir(parents=True)
+            document = source / "document.txt"
+            document.write_bytes(b"original")
+            alias = root / "alias"
+            alias.symlink_to(nested, target_is_directory=True)
+            status, _, error = self.invoke(
+                "import", str(source), str(root / "destination"), "--plan", str(alias / ".." / document.name),
+            )
+            self.assertEqual(status, 2)
+            self.assertIn("symlink", error)
+            self.assertEqual(document.read_bytes(), b"original")
+            self.assertFalse((root / document.name).exists())
+
+    def test_same_plan_spelling_works_for_dry_run_and_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "source.txt"
+            source.write_bytes(b"sample")
+            destination = root / "destination.txt"
+            plan = root / "missing" / ".." / "saved.json"
+            args = ("import", str(source), str(destination), "--plan", str(plan))
+            for action in ("--dry-run", "--apply"):
+                with self.subTest(action=action):
+                    status, _, error = self.invoke(*args, action)
+                    self.assertEqual(status, 0, error)
+            self.assertEqual(destination.read_bytes(), b"sample")
+            self.assertFalse((root / "missing").exists())
+
+    def test_dash_plan_is_refused_before_binding_paths(self) -> None:
+        for action in ("--dry-run", "--apply"):
+            with self.subTest(action=action), mock.patch("prompt_generator.cli._bind_path") as bind:
+                status, output, error = self.invoke("import", "sample.txt", "destination.txt", "--plan", "-", action)
+                self.assertEqual((status, output), (2, ""))
+                self.assertIn("--plan requires a local path", error)
+                bind.assert_not_called()
+
+    def test_dispatch_uses_one_ledger_spelling_for_reads_and_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            bound = root / "ledger.json"
+            alias = root / "system-alias"
+            supplied = alias / bound.name
+            request = ("--prompt-id", f"{PROJECT}:A1", "--revision", "1",
+                       "--carrier-id", "synthetic", "--payload", "synthetic")
+            with mock.patch("prompt_generator.migration._macos_root_alias", return_value=bound):
+                status, _, error = self.invoke("dispatch", "record", str(supplied), *request)
+                self.assertEqual(status, 0, error)
+                status, _, _ = self.invoke("dispatch", "check", str(supplied), *request)
+                self.assertEqual(status, 1)
+            self.assertTrue(bound.is_file())
+            self.assertFalse(alias.exists())
+
+    def test_dispatch_refuses_unsafe_ancestors_before_side_effects(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            actual = root / "actual"
+            actual.mkdir()
+            link = root / "link"
+            link.symlink_to(actual, target_is_directory=True)
+            ledger = root / "ledger.json"
+            request = ("--prompt-id", f"{PROJECT}:A1", "--revision", "1",
+                       "--carrier-id", "synthetic", "--payload", "synthetic")
+            self.assertEqual(self.invoke("dispatch", "record", str(ledger), *request)[0], 0)
+            before = ledger.read_bytes()
+            invalid_paths = (link / ".." / ledger.name, link / "missing" / ledger.name, ledger / "nested" / ledger.name)
+            for path in invalid_paths:
+                for action in ("check", "record"):
+                    with self.subTest(path=path, action=action):
+                        status, _, error = self.invoke("dispatch", action, str(path), *request)
+                        self.assertEqual(status, 2)
+                        self.assertRegex(error, "symlink|not a real directory")
+            self.assertEqual(list(actual.iterdir()), [])
+            self.assertEqual(ledger.read_bytes(), before)
+            self.assertEqual({path.name for path in root.iterdir()}, {"actual", "link", "ledger.json"})
+
     def test_prompt_cross_field_and_generation_metadata_validation_are_strict(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -408,87 +488,6 @@ class CLIE2ETests(unittest.TestCase):
             self.assertEqual((status, output), (2, ""))
             self.assertIn("symlink", error)
             self.assertEqual(list(real.iterdir()), [])
-
-
-    def test_plan_refuses_symlink_before_parent_segment(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve().resolve()
-            source = root / "source"
-            nested = source / "nested"
-            nested.mkdir(parents=True)
-            document = source / "document.txt"
-            document.write_bytes(b"original")
-            alias = root / "alias"
-            alias.symlink_to(nested, target_is_directory=True)
-            status, _, error = self.invoke(
-                "import", str(source), str(root / "destination"), "--plan", str(alias / ".." / document.name),
-            )
-            self.assertEqual(status, 2)
-            self.assertIn("symlink", error)
-            self.assertEqual(document.read_bytes(), b"original")
-            self.assertFalse((root / document.name).exists())
-
-    def test_same_plan_spelling_works_for_dry_run_and_apply(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve().resolve()
-            source = root / "source.txt"
-            source.write_bytes(b"sample")
-            destination = root / "destination.txt"
-            plan = root / "missing" / ".." / "saved.json"
-            args = ("import", str(source), str(destination), "--plan", str(plan))
-            for action in ("--dry-run", "--apply"):
-                with self.subTest(action=action):
-                    status, _, error = self.invoke(*args, action)
-                    self.assertEqual(status, 0, error)
-            self.assertEqual(destination.read_bytes(), b"sample")
-            self.assertFalse((root / "missing").exists())
-
-    def test_dash_plan_is_refused_before_binding_paths(self) -> None:
-        for action in ("--dry-run", "--apply"):
-            with self.subTest(action=action), mock.patch("prompt_generator.cli._bind_path") as bind:
-                status, output, error = self.invoke("import", "sample.txt", "destination.txt", "--plan", "-", action)
-                self.assertEqual((status, output), (2, ""))
-                self.assertIn("--plan requires a local path", error)
-                bind.assert_not_called()
-
-    def test_dispatch_uses_one_ledger_spelling_for_reads_and_writes(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve().resolve()
-            bound = root / "ledger.json"
-            alias = root / "system-alias"
-            supplied = alias / bound.name
-            request = ("--prompt-id", f"{PROJECT}:A1", "--revision", "1",
-                       "--carrier-id", "synthetic", "--payload", "synthetic")
-            with mock.patch("prompt_generator.migration._macos_root_alias", return_value=bound):
-                status, _, error = self.invoke("dispatch", "record", str(supplied), *request)
-                self.assertEqual(status, 0, error)
-                status, _, _ = self.invoke("dispatch", "check", str(supplied), *request)
-                self.assertEqual(status, 1)
-            self.assertTrue(bound.is_file())
-            self.assertFalse(alias.exists())
-
-    def test_dispatch_refuses_unsafe_ancestors_before_side_effects(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve().resolve()
-            actual = root / "actual"
-            actual.mkdir()
-            link = root / "link"
-            link.symlink_to(actual, target_is_directory=True)
-            ledger = root / "ledger.json"
-            request = ("--prompt-id", f"{PROJECT}:A1", "--revision", "1",
-                       "--carrier-id", "synthetic", "--payload", "synthetic")
-            self.assertEqual(self.invoke("dispatch", "record", str(ledger), *request)[0], 0)
-            before = ledger.read_bytes()
-            invalid_paths = (link / ".." / ledger.name, link / "missing" / ledger.name, ledger / "nested" / ledger.name)
-            for path in invalid_paths:
-                for action in ("check", "record"):
-                    with self.subTest(path=path, action=action):
-                        status, _, error = self.invoke("dispatch", action, str(path), *request)
-                        self.assertEqual(status, 2)
-                        self.assertRegex(error, "symlink|not a real directory")
-            self.assertEqual(list(actual.iterdir()), [])
-            self.assertEqual(ledger.read_bytes(), before)
-            self.assertEqual({path.name for path in root.iterdir()}, {"actual", "link", "ledger.json"})
 
 
 if __name__ == "__main__":
